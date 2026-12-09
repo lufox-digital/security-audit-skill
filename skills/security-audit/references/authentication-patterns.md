@@ -1232,9 +1232,9 @@ A frequent fix for broken access control moves a read from a privileged service 
 | Outcome of the read under the user's credentials | Response |
 |---|---|
 | The backend rejects the credentials (password changed or expired, account locked) | End the session; an API answers 401, a browser page redirects to the login page |
-| The backend accepts the credentials but denies this read (LDAP `insufficientAccessRights`, SQL `permission denied`) | Answer 403 or show the object as not visible; keep the session |
+| The backend accepts the credentials but denies this read (LDAP `insufficientAccessRights`, or `noSuchObject` where the access rules hide the entry; SQL `permission denied`) | Answer 403 or show the object as not visible; keep the session |
 | The backend is unreachable or times out | Answer 503 and keep the session; the next request can succeed |
-| The read succeeds with an empty result | Render the empty state; do not treat it as a failure |
+| The read succeeds with an empty result (a denied search can also arrive this way) | Render the empty state; do not treat it as a failure |
 
 Tell the outcomes apart by the backend's error code, not by the fact that the read failed. A handler that maps the first and third outcome to one response either logs users out during an outage or keeps a dead session alive; one that ends the session on a denied read logs users out whenever they open something they may not see. A handler that treats an empty result as an error shows an error page instead of the empty state.
 
