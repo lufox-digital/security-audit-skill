@@ -1232,20 +1232,21 @@ A frequent fix for broken access control moves a read from a privileged service 
 | Outcome of the read under the user's credentials | Response |
 |---|---|
 | The backend rejects the credentials (password changed or expired, account locked) | End the session; an API answers 401, a browser page redirects to the login page |
+| The backend accepts the credentials but denies this read (LDAP `insufficientAccessRights`, SQL `permission denied`) | Answer 403 or show the object as not visible; keep the session |
 | The backend is unreachable or times out | Answer 503 and keep the session; the next request can succeed |
 | The read succeeds with an empty result | Render the empty state; do not treat it as a failure |
 
-A handler that maps the first two outcomes to one response either logs users out during an outage or keeps a dead session alive. A handler that treats an empty result as an error shows an error page instead of the empty state.
+Tell the outcomes apart by the backend's error code, not by the fact that the read failed. A handler that maps the first and third outcome to one response either logs users out during an outage or keeps a dead session alive; one that ends the session on a denied read logs users out whenever they open something they may not see. A handler that treats an empty result as an error shows an error page instead of the empty state.
 
 Reading as the user on every request usually means the application keeps the user's password server-side, for example in the session store. That is a new copy of a secret: review where it is stored, who can read it, and when it is deleted.
 
 **Every copy of the result.** List each place the old read's result was kept: an in-process cache, a per-user snapshot, a rendered-page cache, an ETag. For each copy, check three things:
 
-- Its key cannot be produced by another user. Take the identity part of the key from the authenticated session, never from request data. Encode the other parts without ambiguity, for example as a length-prefixed or JSON-encoded list of (name, value) pairs sorted by name and then value, and keep every value of a repeated parameter.
+- Its key cannot be produced by another user. Take the identity part of the key from the authenticated session, never from request data. Encode the other parts without ambiguity, for example as a length-prefixed or JSON-encoded list of (name, value) pairs sorted by name with a stable sort, so that the values of a repeated parameter keep their request order.
 - A write by the user updates the copy the next request reads, not only the copy of the current request.
 - A write applied to a stale copy stays correct: adding a member who is already present, or removing one who is already gone, is a no-op.
 
-Logout, the session end in the first table row, and a password change made through the application clear the copies that belong to the session. A change made outside the application, directly in the directory, reaches the copies only when they expire: state their lifetime in the release notes.
+Logout, the session end in the first table row, and a password change made through the application clear the copies keyed to that user. A change made outside the application, directly in the directory, reaches the copies only when they expire: state their lifetime in the release notes.
 
 ---
 
