@@ -1223,6 +1223,28 @@ final class RateLimitingTest extends TestCase
 | Medium | Insecure session cookie configuration | 1 week |
 | Low | No idle session timeout | 2 weeks |
 
+## Fixes That Change Which Identity Reads
+
+A common fix for broken access control moves a read from a privileged service account to the signed-in user's own credentials, so that the directory or database enforces what the user may see. The fix closes the leak and opens two new sets of behaviour. A review of such a fix covers both, besides the question whether any data still leaks.
+
+**The new failure outcomes.** The read can now fail for reasons the service account never hit. Give each one its own response:
+
+| Outcome of the user's bind or login | Response |
+|---|---|
+| The backend rejects the credentials (password changed or expired, account locked) | End the session and answer 401; the session cannot read anything again |
+| The backend is unreachable or times out | Answer 503 and keep the session; the next request can succeed |
+| The read succeeds with an empty result | Render the empty state; do not treat it as a failure |
+
+A handler that maps all three to one status either logs users out during an outage or keeps a dead session alive.
+
+**Every copy of the result.** List each place the old read's result was kept: an in-process cache, a per-user snapshot, a rendered-page cache, an ETag. For each copy, check three things:
+
+- Its key holds the identity of the reader. A key built from request data must not let one user produce another user's key, for example through repeated or reordered query parameters; sort the parts with a stable sort.
+- A write by the user updates the copy the next request reads, not only the copy of the current request.
+- A write applied to a stale copy stays correct: adding a member who is already present, or removing one who is already gone, is a no-op.
+
+Logout and a password change clear the copies that belong to the session, or the release notes say how long they live.
+
 ---
 
 ## Related References
