@@ -1240,11 +1240,12 @@ Tell the outcomes apart by the backend's error code, not by the fact that the re
 
 Reading as the user on every request usually means the application keeps the user's password server-side, for example in the session store. That is a new copy of a secret: review where it is stored, who can read it, and when it is deleted.
 
-**Every copy of the result.** List each place the old read's result was kept: an in-process cache, a per-user snapshot, a rendered-page cache, an ETag. For each copy, check three things:
+**Every copy of the result.** List each place the old read's result was kept: an in-process cache, a per-user snapshot, a rendered-page cache, an ETag. For each copy, check four things:
 
-- Its key cannot be produced by another user. Take the identity part of the key from the authenticated session, never from request data. Encode the other parts without ambiguity, for example as a length-prefixed or JSON-encoded list of (name, value) pairs sorted by name with a stable sort, so that the values of a repeated parameter keep their request order.
+- Its key cannot be produced by another user. Take the identity part of the key from the authenticated session, never from request data. Encode the other parts without ambiguity, for example as a length-prefixed or JSON-encoded list of every (name, value) pair in request order. Sort the pairs only where the endpoint's result does not depend on their order; reordered requests then share a key.
 - A write by the user updates the copy the next request reads, not only the copy of the current request.
 - A write applied to a stale copy stays correct: adding a member who is already present, or removing one who is already gone, is a no-op.
+- Entries the service account wrote before the fix deployed cannot be served afterwards: flush the store on deploy, or change the key format so old entries never match.
 
 Logout, the session end in the first table row, and a password change made through the application clear the copies keyed to that user. A change made outside the application, directly in the directory, reaches the copies only when they expire: state their lifetime in the release notes.
 
