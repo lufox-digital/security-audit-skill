@@ -7,7 +7,7 @@ license: "(MIT AND CC-BY-SA-4.0). See LICENSE-MIT and LICENSE-CC-BY-SA-4.0"
 compatibility: "Requires uv (runs the hook on Python 3.11 or later), grep, jq, gh CLI."
 metadata:
   author: Lufox Digital GmbH
-  version: "2.12.1"
+  version: "2.12.2"
   repository: https://github.com/lufox-digital/security-audit-skill
 allowed-tools: Bash(grep:*) Bash(jq:*) Bash(gh:*) Read Glob Grep
 ---
