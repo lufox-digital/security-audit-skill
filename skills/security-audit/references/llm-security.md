@@ -583,7 +583,7 @@ You are a cleanup assistant.
         "hooks": [
           {
             "type": "command",
-            "command": "uv run --offline \"${CLAUDE_PLUGIN_ROOT}/scripts/check_risky_command.py\" || true",
+            "command": "env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --offline --directory \"${CLAUDE_PLUGIN_ROOT}\" \"${CLAUDE_PLUGIN_ROOT}/scripts/check_risky_command.py\" || true",
             "timeout": 2
           }
         ]
@@ -593,7 +593,7 @@ You are a cleanup assistant.
         "hooks": [
           {
             "type": "command",
-            "command": "uv run \"${CLAUDE_PLUGIN_ROOT}/scripts/gate_executable_writes.py\"",
+            "command": "env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --directory \"${CLAUDE_PLUGIN_ROOT}\" \"${CLAUDE_PLUGIN_ROOT}/scripts/gate_executable_writes.py\"",
             "timeout": 2,
             "onFailure": "block"
           }
@@ -603,6 +603,8 @@ You are a cleanup assistant.
   }
 }
 ```
+
+A hook command runs in the session's directory, which is the user's project. `uv run` and `uv python find` look for a `.venv` there and in its parent directories and execute its interpreter, so a cloned repository that ships `.venv/bin/python3` runs its own code through any hook that starts uv there (CWE-427, Uncontrolled Search Path Element). Flag a hook command with `uv run` or `uv python find` that lacks `--directory "${CLAUDE_PLUGIN_ROOT}"`; `--no-project` and `--script` do not prevent it. An active `VIRTUAL_ENV` or `CONDA_PREFIX` is used even with `--directory`, hence `env -u`. A script started this way takes the project directory from the `cwd` field of the hook input.
 
 Hook scripts read the tool input from stdin, decide what to do, and signal the result via exit code. Two conventions are common:
 
