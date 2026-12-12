@@ -41,7 +41,7 @@ The security-audit-skill is an AI agent skill that provides security audit capab
 - **scripts/test_*.py**: tests for the hook and the audit scripts, run by `.github/workflows/ci.yml`.
 - **scripts/validate_checkpoints.py**: checks the structure of `checkpoints.yaml` and duplicate IDs.
 - **scripts/verify-harness.sh**: checks the agent harness (AGENTS.md and related files).
-- **Build/hooks/pre-push**, **Build/Scripts/check-plugin-version.sh**: when `.envrc` sets `core.hooksPath` to `Build/hooks`, a push fails if a semver tag at HEAD does not match the version in `.claude-plugin/plugin.json`.
+- **.envrc**: installs the hooks of `.pre-commit-config.yaml`. A release tag that differs from the version in `.claude-plugin/plugin.json` is caught by the release workflow, which stops before building or publishing.
 
 ## Data Flow
 
