@@ -17,7 +17,6 @@ security-audit-skill/
 │   └── evals/                   # Skill evaluation tests
 ├── hooks/                       # PreToolUse hook configuration (hooks.json)
 ├── scripts/                     # Utility scripts (check_risky_command.py)
-├── Build/                       # Build utilities
 ├── .github/workflows/           # CI (ci.yml, lint.yml, release.yml, auto-merge-deps.yml)
 ├── composer.json                # PHP package definition
 ├── SECURITY.md                  # Security policy

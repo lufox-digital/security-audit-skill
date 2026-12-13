@@ -13,7 +13,7 @@ This document states what a user can expect from this repository in terms of sec
 | Eval scenarios | `skills/security-audit/evals/evals.json` | Checked in CI; not executed. |
 | Audit scripts | `skills/security-audit/scripts/*.sh`, `skills/security-audit/scripts/scanners/*.sh` | On the user's machine, started by the agent or the user, against a target directory or GitHub repository. |
 | PreToolUse hook | `hooks/hooks.json`, `scripts/check_risky_command.py` | In Claude Code, before every Bash tool call, when the plugin's hooks are installed. |
-| Repository checks | `.github/workflows/*.yml`, `.pre-commit-config.yaml`, `scripts/test_*.py`, `scripts/validate_checkpoints.py`, `scripts/verify-harness.sh`, `Build/` | In this repository's CI and on contributors' machines. |
+| Repository checks | `.github/workflows/*.yml`, `.pre-commit-config.yaml`, `scripts/test_*.py`, `scripts/validate_checkpoints.py`, `scripts/verify-harness.sh` | In this repository's CI and on contributors' machines (`.envrc` installs the pre-commit hooks). |
 
 The repository ships no server component, no container image and no library code. It stores nothing and holds no credentials of its own; `github-security-audit.sh` uses the credentials of the user's `gh` CLI.
 
@@ -49,7 +49,7 @@ The repository ships no server component, no container image and no library code
 | A real secret is committed | GitHub secret scanning with push protection (a repository setting) rejects pushes containing a recognised secret; Betterleaks scans every pull request and push to `main`; the fake credentials in the reference examples are listed with a reason in `.gitleaksignore` | `.github/workflows/security.yml`, `.gitleaksignore` |
 | A vulnerable or insecure change to the repository's own code or workflows | Opengrep (findings handled under the [organisation's static analysis rule](https://github.com/lufox-digital/.github/blob/main/SECURITY.md#static-analysis-sast)) and Composer Audit via the `typo3-ci-workflows` security reusable, zizmor for the workflows, dependency review on pull requests, ShellCheck, ruff and actionlint in Skill Validation; CodeQL as the `codeql` job of `security.yml` | `.github/workflows/security.yml`, `.github/workflows/lint.yml`, `.pre-commit-config.yaml` |
 | An outdated linter, hook or action | Renovate proposes updates for the pinned pre-commit hook revisions; they reach `main` through pull requests checked like any other | `renovate.json`, `.pre-commit-config.yaml` |
-| A released archive is tampered with | The release workflow checks that the tag is annotated and signed, then publishes a Cosign-signed `SHA256SUMS.txt` and build-provenance attestations for the archives; a local pre-push hook checks the plugin version against the tag | `.github/workflows/release.yml` (calls the skill-repo-skill release reusable), `Build/hooks/pre-push`, `Build/Scripts/check-plugin-version.sh` |
+| A released archive is tampered with | The release workflow checks that the tag is annotated and signed, then publishes a Cosign-signed `SHA256SUMS.txt` and build-provenance attestations for the archives; it stops before building or publishing when the tag differs from the version in `.claude-plugin/plugin.json` | `.github/workflows/release.yml` (calls the skill-repo-skill release reusable) |
 
 Which checks must pass before a change reaches `main` is set in the repository settings, not in this repository.
 
