@@ -63,10 +63,10 @@ Security audit patterns (OWASP Top 10, LLM Top 10 2025, CWE Top 25 2025, CVSS v4
 ./scripts/security-audit-dispatcher.sh /path/to/project  # auto-detect stack
 ./scripts/security-audit.sh /path/to/project             # PHP-only
 ./scripts/github-security-audit.sh owner/repo            # GH repo
-"${CLAUDE_SKILL_DIR}/scripts/check-security-txt.py" example.org  # RFC 9116; exit 1 = a host has an error
+./scripts/check-security-txt.py example.org         # RFC 9116; exit 1 = a host has an error
 ```
 
-`${CLAUDE_SKILL_DIR}` is this skill's folder; Claude Code fills it in. Elsewhere, run the commands from the skill folder. Run `check-security-txt.py --help` for its options.
+Run the commands from the skill folder. `./scripts/check-security-txt.py --help` lists its options.
 
 Dispatcher detects the stack from indicator files and runs matching `scripts/scanners/*.sh` (13 ecosystems; see `references/` index).
 
