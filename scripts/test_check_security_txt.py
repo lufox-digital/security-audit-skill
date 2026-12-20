@@ -278,6 +278,27 @@ class SignatureTest(unittest.TestCase):
 
 
 class SignedTextTest(unittest.TestCase):
+    def test_header_not_on_its_own_line_is_error_without_crash(self) -> None:
+        body = "Contact: mailto:a@example.org -----BEGIN PGP SIGNED MESSAGE-----\n"
+        self.assertEqual(
+            CHECK.signed_text(body),
+            ("", "no signed-message header on a line of its own"),
+        )
+
+    def test_armor_line_inside_signed_text_is_error(self) -> None:
+        body = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nContact: mailto:a@example.org\n-----BEGIN PGP PUBLIC KEY BLOCK-----\nContact: mailto:b@example.net\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        self.assertEqual(CHECK.signed_text(body)[0], "")
+        self.assertTrue(CHECK.signed_text(body)[1])
+
+    def test_host_check_turns_exception_into_error(self) -> None:
+        original = CHECK._check_host
+        CHECK._check_host = lambda *args: (_ for _ in ()).throw(ValueError("boom"))
+        try:
+            report = CHECK.check_host("example.org", NOW)
+        finally:
+            CHECK._check_host = original
+        self.assertEqual(levels(report.findings, "aborted"), ["ERROR"])
+
     def test_dash_escaped_line_is_unescaped(self) -> None:
         signed = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n- -----x\nContact: mailto:a@example.org\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n"
         self.assertEqual(
@@ -287,7 +308,8 @@ class SignedTextTest(unittest.TestCase):
     def test_second_signed_block_is_error(self) -> None:
         block = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nContact: mailto:a@example.org\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n"
         self.assertEqual(
-            CHECK.signed_text(block + block)[1], "more than one signed block"
+            CHECK.signed_text(block + block)[1],
+            "more than one signed-message header on a line of its own",
         )
 
     def test_control_characters_in_remote_values_are_escaped(self) -> None:

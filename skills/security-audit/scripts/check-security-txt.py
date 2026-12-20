@@ -107,41 +107,41 @@ def signed_text(body: str) -> tuple[str, str]:
     """Return (text whose fields count, problem).
 
     For a cleartext-signed file only the signed part counts (RFC 9116
-    section 2.3); text outside it is a problem, as is a second signed block.
+    section 2.3). Text outside it, a second signed block, or an armor line
+    inside the signed part is a problem, because a reader and gpg could
+    disagree on what the signature covers.
     """
-    if SIGNED_HEADER not in body:
+    lines = [line.rstrip() for line in body.splitlines()]
+    if not any("-----BEGIN PGP" in line for line in lines):
         return body, ""
-    lines = body.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.strip() == SIGNED_HEADER)
-    end = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if i > start and line.strip() == SIGNATURE_HEADER
-        ),
-        None,
-    )
-    if end is None:
+    starts = [i for i, line in enumerate(lines) if line == SIGNED_HEADER]
+    if len(starts) != 1:
+        found = "no" if not starts else "more than one"
+        return "", f"{found} signed-message header on a line of its own"
+    start = starts[0]
+    ends = [i for i, line in enumerate(lines) if i > start and line == SIGNATURE_HEADER]
+    if not ends:
         return "", "signed block has no signature"
+    end = ends[0]
     first = start + 1
-    while first < end and lines[first].strip():
+    while first < end and lines[first]:
         first += 1  # armor headers such as Hash: end at the first blank line
-    signed = [line.removeprefix("- ") for line in lines[first + 1 : end]]
+    part = lines[first + 1 : end]
+    if any(line.startswith("-----") for line in part):
+        return "", "armor line inside the signed text"
+    signed = [line.removeprefix("- ") for line in part]
     sig_end = next(
         (
             i
             for i, line in enumerate(lines)
-            if i > end and line.strip().startswith("-----END PGP SIGNATURE")
+            if i > end and line == "-----END PGP SIGNATURE-----"
         ),
         len(lines) - 1,
     )
     outside = [line for line in lines[:start] + lines[sig_end + 1 :] if line.strip()]
-    problem = ""
-    if any(line.strip() == SIGNED_HEADER for line in lines[end:]):
-        problem = "more than one signed block"
-    elif outside:
-        problem = f"{len(outside)} non-blank line(s) outside the signed block"
-    return "\n".join(signed), problem
+    if outside or len(ends) > 1:
+        return "\n".join(signed), "content outside the signed block"
+    return "\n".join(signed), ""
 
 
 def parse_fields(body: str) -> dict[str, list[str]]:
@@ -298,7 +298,8 @@ def verify_signature(
         )
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
-        command = [*base, "--verify", str(file_path)]
+        plain_path = Path(home, "plain.txt")
+        command = [*base, "--output", str(plain_path), "--decrypt", str(file_path)]
         if detached is not None:
             Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
             command = [
@@ -308,6 +309,20 @@ def verify_signature(
                 str(file_path),
             ]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
+        plain = (
+            plain_path.read_text(encoding="utf-8", errors="replace")
+            if detached is None and plain_path.exists()
+            else None
+        )
+    if plain is not None:
+        ours = signed_text(response.body)[0].splitlines()
+        theirs = [line.rstrip() for line in plain.splitlines()]
+        if [line.rstrip() for line in ours] != theirs:
+            report.add(
+                "ERROR",
+                "the text gpg verified differs from the text this script parsed",
+            )
+            return
     kind = "detached" if detached is not None else "cleartext"
     signers: set[str] = set()
     primary = ""
@@ -348,7 +363,9 @@ def verify_signature(
         )
 
 
-def check_host(host: str, now: dt.datetime, trusted: list[str] | None = None) -> Report:
+def _check_host(
+    host: str, now: dt.datetime, trusted: list[str] | None = None
+) -> Report:
     base = host.rstrip("/") if "://" in host else f"https://{host}"
     report = Report(base)
     main = fetch(base + WELL_KNOWN)
@@ -381,6 +398,15 @@ def check_host(host: str, now: dt.datetime, trusted: list[str] | None = None) ->
     if not report.has_error:
         report.add("OK", "no RFC 9116 error")
     return report
+
+
+def check_host(host: str, now: dt.datetime, trusted: list[str] | None = None) -> Report:
+    try:
+        return _check_host(host, now, trusted)
+    except Exception as error:  # noqa: BLE001 - a hostile answer must not stop the other hosts
+        report = Report(host)
+        report.add("ERROR", f"check aborted: {type(error).__name__}: {error}")
+        return report
 
 
 def main(argv: list[str] | None = None) -> int:
