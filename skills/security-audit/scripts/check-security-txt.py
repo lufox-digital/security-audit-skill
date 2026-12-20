@@ -246,6 +246,39 @@ def check_body(
     return fields
 
 
+@dataclass
+class GpgResult:
+    returncode: int
+    stdout: str  # the status lines (--status-fd)
+    output: bytes
+    too_big: bool
+
+
+def run_gpg(command: list[str], status_path: Path, limit: int) -> GpgResult:
+    """Run gpg with status lines to a file and its output read up to limit bytes."""
+    with (
+        status_path.open("w", encoding="utf-8") as status,
+        subprocess.Popen(
+            [*command[:1], "--status-fd", "2", *command[1:]],
+            stdout=subprocess.PIPE,
+            stderr=status,
+        ) as proc,
+    ):
+        assert proc.stdout is not None
+        output = proc.stdout.read(limit)
+        too_big = len(output) >= limit and bool(proc.stdout.read(1))
+        if too_big:
+            proc.kill()
+        try:
+            returncode = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            returncode = proc.wait()
+    with status_path.open(encoding="utf-8", errors="replace") as handle:
+        lines = handle.read(100_000)
+    return GpgResult(returncode, lines, output, too_big)
+
+
 def fingerprints_from(values: list[str]) -> set[str]:
     return {value.replace(" ", "").upper() for value in values}
 
@@ -291,21 +324,20 @@ def verify_signature(
         )
         return
     with tempfile.TemporaryDirectory() as home:
-        base = [gpg, "--homedir", home, "--batch", "--quiet", "--status-fd", "1"]
+        base = [gpg, "--homedir", home, "--batch", "--quiet"]
         subprocess.run(
             [*base, "--import"],
             input=key.body,
             text=True,
             capture_output=True,
             check=False,
+            timeout=60,
         )
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
-        plain_path = Path(home, "plain.txt")
-        # --decrypt only on one well-formed cleartext block: such a file holds no
-        # compressed packet, so the plaintext cannot be larger than the body.
-        command = [*base, "--output", str(plain_path), "--decrypt", str(file_path)]
-        if detached is not None:
+        if detached is None:
+            command = [*base, "--output", "-", "--decrypt", str(file_path)]
+        else:
             Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
             command = [
                 *base,
@@ -313,17 +345,20 @@ def verify_signature(
                 str(Path(home, "security.txt.asc")),
                 str(file_path),
             ]
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=60
+        # gpg's output is read through a pipe and capped at the size of the body:
+        # a signature packet can hold compressed data that expands far beyond it.
+        result = run_gpg(
+            command, Path(home, "status.txt"), len(response.body.encode()) + 1
         )
-        plain = None
-        if detached is None and plain_path.exists():
-            with plain_path.open(encoding="utf-8", errors="replace") as handle:
-                plain = handle.read(len(response.body) + 1)
-    if plain is not None:
+    if result.too_big:
+        report.add(
+            "ERROR", "gpg produced more output than the file holds; not verified"
+        )
+        return
+    if detached is None:
         ours = signed_text(response.body)[0].splitlines()
-        theirs = [line.rstrip() for line in plain.splitlines()]
-        if [line.rstrip() for line in ours] != theirs:
+        theirs = result.output.decode("utf-8", "replace").splitlines()
+        if [line.rstrip() for line in ours] != [line.rstrip() for line in theirs]:
             report.add(
                 "ERROR",
                 "the text gpg verified differs from the text this script parsed",

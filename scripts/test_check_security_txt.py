@@ -294,6 +294,15 @@ class SignedTextTest(unittest.TestCase):
         self.assertEqual(CHECK.signed_text(body)[0], "")
         self.assertTrue(CHECK.signed_text(body)[1])
 
+    def test_gpg_output_beyond_the_limit_is_cut_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            endless = Path(tmp, "endless")
+            endless.write_text("#!/bin/sh\nexec yes\n")
+            endless.chmod(0o755)
+            result = CHECK.run_gpg([str(endless)], Path(tmp, "status.txt"), 1000)
+        self.assertTrue(result.too_big)
+        self.assertEqual(len(result.output), 1000)
+
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host
         CHECK._check_host = lambda *args: (_ for _ in ()).throw(ValueError("boom"))
