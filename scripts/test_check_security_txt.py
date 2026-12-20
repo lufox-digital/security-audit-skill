@@ -1,0 +1,301 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Lufox Digital GmbH
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Tests for skills/security-audit/scripts/check-security-txt.py."""
+
+import datetime as dt
+import importlib.util
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+SCRIPT = (
+    Path(__file__).resolve().parent.parent
+    / "skills"
+    / "security-audit"
+    / "scripts"
+    / "check-security-txt.py"
+)
+SPEC = importlib.util.spec_from_file_location("check_security_txt", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+CHECK: Any = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = CHECK
+SPEC.loader.exec_module(CHECK)
+
+NOW = dt.datetime(2026, 12, 20, tzinfo=dt.UTC)
+URL = "https://example.org/.well-known/security.txt"
+
+# Served by https://typo3.community/.well-known/security.txt on 2026-12-20,
+# the file that caused this script, copied unchanged.
+TYPO3_COMMUNITY_2026_12_20 = """-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+# Please report vulnerabilities using the TYPO3 security team address
+Contact: mailto:security@typo3.org
+
+# OpenPGP key
+Encryption: https://typo3.org/fileadmin/community/teams/security/B41CC3EF373E0F5C70187FE93BEFBD27C05FBE60.asc
+Encryption: https://keys.openpgp.org/vks/v1/by-fingerprint/B41CC3EF373E0F5C70187FE93BEFBD27C05FBE60
+Encryption: openpgp4fpr:B41CC3EF373E0F5C70187FE93BEFBD27C05FBE60
+
+# Preferred language when contacting us
+Preferred-Languages: en
+
+Policy: https://typo3.org/community/teams/security/incident-handling
+
+# Canonical URL
+Canonical: https://typo3.org/security.txt
+-----BEGIN PGP SIGNATURE-----
+
+iQFHBAEBCAAxFiEEtBzD7zc+D1xwGH/pO++9J8BfvmAFAl48l3cTHHNlY3VyaXR5
+QHR5cG8zLm9yZwAKCRA7770nwF++YDiJCADOaMwukxyD7JGZHChu3FElFJyfPFq3
+AcgXgSa4f4hZLiZkQwGjfahD36LSgZbudirPMoXn0XXPeF1/o6kIA3CNHzX8Z7rd
+QxhN7tEKzOXaQabFLFkxXMPSf8Uj/Gptsu0rf1pyKrG4eh8KhJSV/8uHFD8RGeMx
+88faTIM1VXakoaJDHLMQ1fkb8Nb3ooNXxWWAAy2+lxG5QkikRDCjkeUNwr9nnyiF
+r8DgKv46LdqQWUedRaOjyAYog30jahlD46RHrfEb4rmVJGk3GOfuZnZAs/qwYWfV
+otIzGzet7EWtEJld3OK0MsowLbt6WOl1/99QUPzglc/TSrEuf7JOQqu2
+=7/kv
+-----END PGP SIGNATURE-----
+"""
+
+VALID = """Contact: mailto:security@example.org
+Expires: 2027-06-30T23:59:59Z
+Policy: https://example.org/policy
+Canonical: https://example.org/.well-known/security.txt
+"""
+
+
+def body_findings(body: str, retrieved=(URL,)) -> list[tuple[str, str]]:
+    report = CHECK.Report("https://example.org")
+    CHECK.check_body(report, body, list(retrieved), NOW)
+    return report.findings
+
+
+def levels(findings, word: str) -> list[str]:
+    return [level for level, text in findings if word in text]
+
+
+class RealArtefactTest(unittest.TestCase):
+    def test_typo3_community_file_of_2026_12_20(self) -> None:
+        findings = body_findings(
+            TYPO3_COMMUNITY_2026_12_20,
+            ("https://typo3.community/.well-known/security.txt",),
+        )
+        self.assertEqual(levels(findings, "Expires"), ["ERROR"])
+        self.assertEqual(levels(findings, "Canonical"), ["WARN"])
+        self.assertEqual(levels(findings, "Contact"), [])
+
+
+class FieldTest(unittest.TestCase):
+    def test_valid_file_has_no_finding(self) -> None:
+        self.assertEqual(body_findings(VALID), [])
+
+    def test_signature_block_is_not_parsed_as_fields(self) -> None:
+        fields = CHECK.parse_fields(TYPO3_COMMUNITY_2026_12_20)
+        self.assertNotIn(
+            "iqfhbaebcaaxfieetbzd7zc+d1xwgh/po++9j8bfvmafal48l3cthhnly3vyaxr5", fields
+        )
+        self.assertEqual(fields["contact"], ["mailto:security@typo3.org"])
+        self.assertNotIn("hash", fields)
+
+    def test_armor_header_in_signature_block_is_not_a_field(self) -> None:
+        signed = VALID.replace(
+            "Contact:",
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nContact:",
+            1,
+        )
+        signed += "-----BEGIN PGP SIGNATURE-----\nComment: Contact: https://attacker.example\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        fields = CHECK.parse_fields(signed)
+        self.assertEqual(fields["contact"], ["mailto:security@example.org"])
+        self.assertNotIn("comment", fields)
+
+    def test_missing_contact_is_error(self) -> None:
+        body = VALID.replace("Contact: mailto:security@example.org\n", "")
+        self.assertEqual(levels(body_findings(body), "Contact"), ["ERROR"])
+
+    def test_expires_twice_is_error(self) -> None:
+        body = VALID + "Expires: 2027-01-01T00:00:00Z\n"
+        self.assertEqual(levels(body_findings(body), "exactly once"), ["ERROR"])
+
+    def test_expires_in_the_past_is_error(self) -> None:
+        body = VALID.replace("2027-06-30", "2026-01-01")
+        self.assertEqual(levels(body_findings(body), "past"), ["ERROR"])
+
+    def test_expires_more_than_a_year_ahead_is_warning(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "2030-01-01T00:00:00z")
+        self.assertEqual(levels(body_findings(body), "Expires"), ["WARN"])
+
+    def test_expires_without_offset_is_error(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "2027-06-30T23:59:59")
+        self.assertEqual(levels(body_findings(body), "RFC 3339"), ["ERROR"])
+
+    def test_canonical_matching_the_final_url_has_no_warning(self) -> None:
+        findings = body_findings(
+            VALID, ("https://example.com/.well-known/security.txt", URL)
+        )
+        self.assertEqual(levels(findings, "Canonical"), [])
+
+    def test_http_policy_is_error(self) -> None:
+        body = VALID.replace("https://example.org/policy", "http://example.org/policy")
+        self.assertEqual(levels(body_findings(body), "Policy"), ["ERROR"])
+
+    def test_missing_policy_is_warning(self) -> None:
+        body = VALID.replace("Policy: https://example.org/policy\n", "")
+        self.assertEqual(levels(body_findings(body), "Policy"), ["WARN"])
+
+
+class ResponseTest(unittest.TestCase):
+    def check(self, **kwargs) -> list[tuple[str, str]]:
+        values = {
+            "url": URL,
+            "status": 200,
+            "content_type": "text/plain; charset=utf-8",
+            "final_url": URL,
+            "body": VALID,
+        }
+        values.update(kwargs)
+        report = CHECK.Report("https://example.org")
+        CHECK.check_response(report, CHECK.Response(**values))
+        return report.findings
+
+    def test_plain_text_over_https_passes(self) -> None:
+        self.assertEqual(self.check(), [])
+
+    def test_html_challenge_page_is_error(self) -> None:
+        self.assertEqual(
+            levels(self.check(content_type="text/html; charset=utf-8"), "Content-Type"),
+            ["ERROR"],
+        )
+
+    def test_redirect_to_http_is_error(self) -> None:
+        self.assertEqual(
+            levels(
+                self.check(final_url="http://example.org/.well-known/security.txt"),
+                "https",
+            ),
+            ["ERROR"],
+        )
+
+    def test_missing_charset_is_warning(self) -> None:
+        self.assertEqual(
+            levels(self.check(content_type="text/plain"), "charset"), ["WARN"]
+        )
+
+    def test_not_found_is_error(self) -> None:
+        self.assertEqual(levels(self.check(status=404), "HTTP 404"), ["ERROR"])
+
+
+@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
+class SignatureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.home = tempfile.TemporaryDirectory()
+        gpg = [
+            "gpg",
+            "--homedir",
+            cls.home.name,
+            "--batch",
+            "--quiet",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+        ]
+        subprocess.run(
+            [
+                *gpg,
+                "--quick-gen-key",
+                "test <test@example.org>",
+                "rsa2048",
+                "sign",
+                "never",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        cls.public_key = subprocess.run(
+            [*gpg, "--armor", "--export"], check=True, capture_output=True, text=True
+        ).stdout
+        body = VALID + "Encryption: https://example.org/key.asc\n"
+        cls.signed = subprocess.run(
+            [*gpg, "--clearsign"],
+            input=body,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        cls.detached = subprocess.run(
+            [*gpg, "--armor", "--detach-sign"],
+            input=body,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        cls.body = body
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.home.cleanup()
+
+    def verify(self, served: str, asc: str | None) -> list[tuple[str, str]]:
+        def fake_fetch(url: str, timeout: float = 20.0):
+            if url.endswith("/key.asc"):
+                return CHECK.Response(
+                    url, 200, "application/pgp-keys", url, self.public_key
+                )
+            if url.endswith(".asc") and asc is not None:
+                return CHECK.Response(url, 200, "text/plain", url, asc)
+            return CHECK.Response(url, 404, "text/html", url, "")
+
+        original = CHECK.fetch
+        CHECK.fetch = fake_fetch
+        try:
+            report = CHECK.Report("https://example.org")
+            CHECK.verify_signature(
+                report,
+                CHECK.Response(URL, 200, "text/plain", URL, served),
+                CHECK.parse_fields(served),
+            )
+            return report.findings
+        finally:
+            CHECK.fetch = original
+
+    def test_good_cleartext_signature(self) -> None:
+        self.assertEqual(levels(self.verify(self.signed, None), "signature"), ["OK"])
+
+    def test_edited_cleartext_signature_is_error(self) -> None:
+        edited = self.signed.replace(
+            "mailto:security@example.org", "mailto:other@example.org"
+        )
+        self.assertEqual(levels(self.verify(edited, None), "signature"), ["ERROR"])
+
+    def test_good_detached_signature(self) -> None:
+        self.assertEqual(
+            levels(self.verify(self.body, self.detached), "signature"), ["OK"]
+        )
+
+    def test_detached_signature_of_other_content_is_error(self) -> None:
+        self.assertEqual(
+            levels(
+                self.verify(
+                    self.body + "Hiring: https://example.org/jobs\n", self.detached
+                ),
+                "signature",
+            ),
+            ["ERROR"],
+        )
+
+    def test_unsigned_file_is_info(self) -> None:
+        self.assertEqual(levels(self.verify(self.body, None), "signature"), ["INFO"])
+
+
+if __name__ == "__main__":
+    unittest.main()

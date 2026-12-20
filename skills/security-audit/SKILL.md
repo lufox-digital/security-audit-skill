@@ -63,6 +63,7 @@ Security audit patterns (OWASP Top 10, LLM Top 10 2025, CWE Top 25 2025, CVSS v4
 ./scripts/security-audit-dispatcher.sh /path/to/project  # auto-detect stack
 ./scripts/security-audit.sh /path/to/project             # PHP-only
 ./scripts/github-security-audit.sh owner/repo            # GH repo
+"${CLAUDE_SKILL_DIR}/scripts/check-security-txt.py" example.org  # security.txt against RFC 9116
 ```
 
 Dispatcher detects the stack from indicator files and runs matching `scripts/scanners/*.sh` (13 ecosystems; see `references/` index).

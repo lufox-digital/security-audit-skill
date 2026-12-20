@@ -1,0 +1,336 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Lufox Digital GmbH
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Check the security.txt of one or more hosts against RFC 9116.
+
+Usage: check-security-txt.py [--json] [--now ISO8601] [--user-agent UA] HOST [HOST ...]
+
+A HOST is a host name (example.org) or a base URL (https://example.org).
+For each host the script reads /.well-known/security.txt and the legacy
+/security.txt, follows redirects, and checks the fields RFC 9116 defines.
+When gpg is installed, it verifies a clear-signed file, or a detached
+signature at <file URL>.asc, with the key from the first https Encryption
+field. A bot wall can answer differently per user agent: compare two
+runs with different --user-agent values before a finding rests on one.
+Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+WELL_KNOWN = "/.well-known/security.txt"
+LEGACY = "/security.txt"
+URI_FIELDS = {
+    "acknowledgments",
+    "canonical",
+    "contact",
+    "encryption",
+    "hiring",
+    "policy",
+}
+ONE_YEAR = dt.timedelta(days=365)
+USER_AGENT = ["check-security-txt/1.0"]
+
+
+@dataclass
+class Response:
+    url: str
+    status: int | None
+    content_type: str
+    final_url: str
+    body: str
+    error: str = ""
+
+
+@dataclass
+class Report:
+    host: str
+    findings: list[tuple[str, str]] = field(default_factory=list)
+
+    def add(self, level: str, text: str) -> None:
+        self.findings.append((level, text))
+
+    @property
+    def has_error(self) -> bool:
+        return any(level == "ERROR" for level, _ in self.findings)
+
+
+def fetch(url: str, timeout: float = 20.0) -> Response:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT[0]})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            raw = answer.read(1_000_000)
+            return Response(
+                url,
+                answer.status,
+                answer.headers.get("Content-Type", ""),
+                answer.url,
+                raw.decode("utf-8", "replace"),
+            )
+    except urllib.error.HTTPError as error:
+        return Response(
+            url, error.code, error.headers.get("Content-Type", ""), error.url, ""
+        )
+    except (urllib.error.URLError, OSError) as error:
+        return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
+
+
+def parse_fields(body: str) -> dict[str, list[str]]:
+    """Return the field values of a security.txt body, signature block removed."""
+    fields: dict[str, list[str]] = {}
+    in_signature = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("-----BEGIN PGP SIGNATURE"):
+            in_signature = True
+        if stripped.startswith("-----END PGP SIGNATURE"):
+            in_signature = False
+            continue
+        if in_signature or not stripped or stripped.startswith(("#", "-----", "Hash:")):
+            continue
+        name, sep, value = stripped.partition(":")
+        if sep:
+            fields.setdefault(name.strip().lower(), []).append(value.strip())
+    return fields
+
+
+def parse_time(value: str) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(value.upper())
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def check_response(report: Report, response: Response) -> bool:
+    """Check transport and content type. Return True when a file was served."""
+    if response.status is None:
+        report.add("ERROR", f"{response.url}: no answer ({response.error})")
+        return False
+    where = (
+        response.url
+        if response.final_url == response.url
+        else f"{response.url} -> {response.final_url}"
+    )
+    if response.status != 200:
+        report.add("ERROR", f"{where}: HTTP {response.status}")
+        return False
+    if not response.final_url.startswith("https://"):
+        report.add("ERROR", f"{where}: served without https (RFC 9116 section 3)")
+    media, _, params = response.content_type.partition(";")
+    if media.strip().lower() != "text/plain":
+        report.add(
+            "ERROR",
+            f"{where}: Content-Type {response.content_type or 'missing'}, needs text/plain (section 3)",
+        )
+        return False
+    if "utf-8" not in params.lower():
+        report.add("WARN", f"{where}: Content-Type has no charset=utf-8 (section 3)")
+    return True
+
+
+def check_body(
+    report: Report, body: str, retrieved_from: list[str], now: dt.datetime
+) -> dict[str, list[str]]:
+    fields = parse_fields(body)
+    if not fields.get("contact"):
+        report.add("ERROR", "Contact missing (section 2.5.3)")
+    expires = fields.get("expires", [])
+    if len(expires) != 1:
+        report.add(
+            "ERROR",
+            f"Expires must appear exactly once, found {len(expires)} (section 2.5.5)",
+        )
+    else:
+        moment = parse_time(expires[0])
+        if moment is None:
+            report.add(
+                "ERROR",
+                f"Expires {expires[0]!r} is no RFC 3339 date-time (section 2.5.5)",
+            )
+        elif moment <= now:
+            report.add(
+                "ERROR", f"Expires {expires[0]} lies in the past (section 2.5.5)"
+            )
+        elif moment - now > ONE_YEAR:
+            report.add(
+                "WARN",
+                f"Expires {expires[0]} is more than one year ahead (section 2.5.5 recommends less)",
+            )
+    if len(fields.get("preferred-languages", [])) > 1:
+        report.add(
+            "ERROR", "Preferred-Languages appears more than once (section 2.5.8)"
+        )
+    for name in sorted(URI_FIELDS):
+        for value in fields.get(name, []):
+            scheme = value.split(":", 1)[0].lower()
+            if scheme == "http":
+                report.add("ERROR", f"{name.title()} {value} must use https")
+    canonical = fields.get("canonical", [])
+    if canonical and not set(retrieved_from) & set(canonical):
+        report.add(
+            "WARN",
+            f"Canonical {', '.join(canonical)} does not list {retrieved_from[-1]}; "
+            "section 2.5.2 says the contents SHOULD NOT be trusted",
+        )
+    if not fields.get("policy"):
+        report.add(
+            "WARN", "Policy missing; section 3.1 says organizations SHOULD use it"
+        )
+    return fields
+
+
+def verify_signature(
+    report: Report, response: Response, fields: dict[str, list[str]]
+) -> None:
+    gpg = shutil.which("gpg")
+    clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
+    detached = None if clear_signed else fetch(response.final_url + ".asc")
+    if detached is not None and (
+        detached.status != 200 or "BEGIN PGP SIGNATURE" not in detached.body
+    ):
+        report.add(
+            "INFO",
+            "no signature (section 2.3 recommends an OpenPGP cleartext signature)",
+        )
+        return
+    if gpg is None:
+        report.add("INFO", "signature present, not verified: gpg not installed")
+        return
+    key_urls = [
+        value for value in fields.get("encryption", []) if value.startswith("https://")
+    ]
+    key = next(
+        (
+            answer
+            for answer in map(fetch, key_urls)
+            if answer.status == 200 and "BEGIN PGP PUBLIC KEY" in answer.body
+        ),
+        None,
+    )
+    if key is None:
+        report.add(
+            "WARN",
+            "signature present, not verified: no Encryption URL served a public key",
+        )
+        return
+    with tempfile.TemporaryDirectory() as home:
+        base = [gpg, "--homedir", home, "--batch", "--quiet"]
+        subprocess.run(
+            [*base, "--import"],
+            input=key.body,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        file_path = Path(home, "security.txt")
+        file_path.write_text(response.body, encoding="utf-8")
+        command = [*base, "--verify", str(file_path)]
+        if detached is not None:
+            Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
+            command = [
+                *base,
+                "--verify",
+                str(Path(home, "security.txt.asc")),
+                str(file_path),
+            ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    kind = "detached" if detached is not None else "cleartext"
+    if result.returncode == 0:
+        report.add("OK", f"{kind} signature verifies with the key from {key.url}")
+    else:
+        report.add(
+            "ERROR", f"{kind} signature does not verify with the key from {key.url}"
+        )
+
+
+def check_host(host: str, now: dt.datetime) -> Report:
+    base = host.rstrip("/") if "://" in host else f"https://{host}"
+    report = Report(base)
+    main = fetch(base + WELL_KNOWN)
+    if check_response(report, main):
+        fields = check_body(report, main.body, [main.url, main.final_url], now)
+        verify_signature(report, main, fields)
+    legacy = fetch(base + LEGACY)
+    if (
+        legacy.status == 200
+        and legacy.final_url != legacy.url
+        and legacy.final_url == main.final_url
+    ):
+        report.add("OK", f"{LEGACY} redirects to the same file")
+    elif (
+        legacy.status == 200
+        and legacy.content_type.lower().startswith("text/plain")
+        and legacy.body == main.body
+    ):
+        report.add("OK", f"{LEGACY} serves the same file")
+    elif legacy.status in (404, 410):
+        report.add(
+            "INFO", f"{LEGACY}: HTTP {legacy.status} (the legacy path is optional)"
+        )
+    else:
+        report.add(
+            "WARN",
+            f"{LEGACY}: HTTP {legacy.status}, {legacy.content_type or 'no Content-Type'}, "
+            f"final URL {legacy.final_url}; serve the same file, redirect, or answer 404",
+        )
+    if not report.has_error:
+        report.add("OK", "no RFC 9116 error")
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("hosts", nargs="+", metavar="HOST")
+    parser.add_argument("--json", action="store_true", help="print one JSON array")
+    parser.add_argument(
+        "--now", help="reference time for Expires (RFC 3339), default: now"
+    )
+    parser.add_argument(
+        "--user-agent", default=USER_AGENT[0], help="User-Agent header of every request"
+    )
+    args = parser.parse_args(argv)
+    USER_AGENT[0] = args.user_agent
+    now = parse_time(args.now) if args.now else dt.datetime.now(dt.UTC)
+    if now is None:
+        parser.error("--now needs an RFC 3339 date-time with offset")
+    reports = [check_host(host, now) for host in args.hosts]
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "host": r.host,
+                        "error": r.has_error,
+                        "findings": [{"level": lv, "text": t} for lv, t in r.findings],
+                    }
+                    for r in reports
+                ],
+                indent=2,
+            )
+        )
+    else:
+        for r in reports:
+            print(r.host)
+            for level, text in r.findings:
+                print(f"  {level:5} {text}")
+    return 1 if any(r.has_error for r in reports) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
