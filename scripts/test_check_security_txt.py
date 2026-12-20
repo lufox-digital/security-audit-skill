@@ -303,6 +303,15 @@ class SignedTextTest(unittest.TestCase):
         self.assertTrue(result.too_big)
         self.assertEqual(len(result.output), 1000)
 
+    def test_gpg_past_the_deadline_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stuck = Path(tmp, "stuck")
+            stuck.write_text("#!/bin/sh\nexec sleep 30\n")
+            stuck.chmod(0o755)
+            result = CHECK.run_gpg([str(stuck)], Path(tmp, "status.txt"), 1000, 1)
+        self.assertTrue(result.too_big)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host
         CHECK._check_host = lambda *args: (_ for _ in ()).throw(ValueError("boom"))

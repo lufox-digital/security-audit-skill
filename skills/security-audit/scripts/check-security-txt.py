@@ -26,10 +26,12 @@ import argparse
 import datetime as dt
 import json
 import re
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -254,26 +256,49 @@ class GpgResult:
     too_big: bool
 
 
-def run_gpg(command: list[str], status_path: Path, limit: int) -> GpgResult:
-    """Run gpg with status lines to a file and its output read up to limit bytes."""
+def _limit_file_size() -> None:
+    """Cap every file the child writes (the status file) at 1 MB."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, 1_000_000))
+
+
+def run_gpg(
+    command: list[str], status_path: Path, limit: int, deadline: float = 60
+) -> GpgResult:
+    """Run gpg with one 60-second deadline, its output capped at limit bytes."""
+    chunks: list[bytes] = []
     with (
         status_path.open("w", encoding="utf-8") as status,
         subprocess.Popen(
-            [*command[:1], "--status-fd", "2", *command[1:]],
+            [
+                *command[:1],
+                "--status-fd",
+                "2",
+                "--max-output",
+                str(limit),
+                *command[1:],
+            ],
             stdout=subprocess.PIPE,
             stderr=status,
+            preexec_fn=_limit_file_size,  # noqa: PLW1509 - no threads hold locks here
         ) as proc,
     ):
         assert proc.stdout is not None
-        output = proc.stdout.read(limit)
-        too_big = len(output) >= limit and bool(proc.stdout.read(1))
-        if too_big:
+        stdout = proc.stdout
+
+        def read() -> None:
+            chunks.append(stdout.read(limit))
+            chunks.append(stdout.read(1))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(deadline)
+        killed = reader.is_alive() or len(chunks) < 2 or bool(chunks[1])
+        if killed:
             proc.kill()
-        try:
-            returncode = proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            returncode = proc.wait()
+        returncode = proc.wait()
+        reader.join(5)
+    output = chunks[0] if chunks else b""
+    too_big = killed
     with status_path.open(encoding="utf-8", errors="replace") as handle:
         lines = handle.read(100_000)
     return GpgResult(returncode, lines, output, too_big)
