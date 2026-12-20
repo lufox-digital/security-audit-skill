@@ -198,59 +198,35 @@ class SignatureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.home = tempfile.TemporaryDirectory()
-        gpg = [
-            "gpg",
-            "--homedir",
-            cls.home.name,
-            "--batch",
-            "--quiet",
-            "--pinentry-mode",
-            "loopback",
-            "--passphrase",
-            "",
-        ]
-        subprocess.run(
-            [
-                *gpg,
-                "--quick-gen-key",
-                "test <test@example.org>",
-                "rsa2048",
-                "sign",
-                "never",
-            ],
-            check=True,
-            capture_output=True,
+        gpg = ["gpg", "--homedir", cls.home.name, "--batch", "--quiet"]
+        gpg += ["--pinentry-mode", "loopback", "--passphrase", ""]
+
+        def run(*args: str, data: str | None = None) -> str:
+            return subprocess.run(
+                [*gpg, *args], input=data, check=True, capture_output=True, text=True
+            ).stdout
+
+        run("--quick-gen-key", "test <test@example.org>", "rsa2048", "sign", "never")
+        cls.public_key = run("--armor", "--export")
+        cls.fpr = next(
+            line.split(":")[9]
+            for line in run("--with-colons", "--fingerprint").splitlines()
+            if line.startswith("fpr:")
         )
-        cls.public_key = subprocess.run(
-            [*gpg, "--armor", "--export"], check=True, capture_output=True, text=True
-        ).stdout
-        body = VALID + "Encryption: https://example.org/key.asc\n"
-        cls.signed = subprocess.run(
-            [*gpg, "--clearsign"],
-            input=body,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        cls.detached = subprocess.run(
-            [*gpg, "--armor", "--detach-sign"],
-            input=body,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        cls.body = body
+        cls.body = VALID + "Encryption: https://example.org/key.asc\n"
+        cls.named_body = cls.body + f"Encryption: openpgp4fpr:{cls.fpr}\n"
+        cls.signed = run("--clearsign", data=cls.body)
+        cls.named_signed = run("--clearsign", data=cls.named_body)
+        cls.detached = run("--armor", "--detach-sign", data=cls.body)
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.home.cleanup()
 
-    def verify(self, served: str, asc: str | None) -> list[tuple[str, str]]:
+    def verify(self, served: str, asc: str | None, trusted=None) -> list[str]:
         def fake_fetch(url: str, timeout: float = 20.0):
             if url.endswith("/key.asc"):
-                return CHECK.Response(
-                    url, 200, "application/pgp-keys", url, self.public_key
-                )
+                return CHECK.Response(url, 200, "text/plain", url, self.public_key)
             if url.endswith(".asc") and asc is not None:
                 return CHECK.Response(url, 200, "text/plain", url, asc)
             return CHECK.Response(url, 404, "text/html", url, "")
@@ -259,42 +235,69 @@ class SignatureTest(unittest.TestCase):
         CHECK.fetch = fake_fetch
         try:
             report = CHECK.Report("https://example.org")
+            response = CHECK.Response(URL, 200, "text/plain", URL, served)
             CHECK.verify_signature(
-                report,
-                CHECK.Response(URL, 200, "text/plain", URL, served),
-                CHECK.parse_fields(served),
+                report, response, CHECK.parse_fields(served), trusted
             )
-            return report.findings
+            return levels(report.findings, "signature")
         finally:
             CHECK.fetch = original
 
-    def test_good_cleartext_signature(self) -> None:
-        self.assertEqual(levels(self.verify(self.signed, None), "signature"), ["OK"])
+    def test_cleartext_signature_by_trusted_key(self) -> None:
+        self.assertEqual(self.verify(self.signed, None, [self.fpr]), ["OK"])
+
+    def test_cleartext_signature_by_key_the_file_names_is_warning(self) -> None:
+        self.assertEqual(self.verify(self.named_signed, None), ["WARN"])
+
+    def test_cleartext_signature_by_unnamed_key_is_error(self) -> None:
+        self.assertEqual(self.verify(self.signed, None), ["ERROR"])
+
+    def test_signature_by_other_than_trusted_key_is_error(self) -> None:
+        self.assertEqual(self.verify(self.signed, None, ["0" * 40]), ["ERROR"])
 
     def test_edited_cleartext_signature_is_error(self) -> None:
-        edited = self.signed.replace(
-            "mailto:security@example.org", "mailto:other@example.org"
-        )
-        self.assertEqual(levels(self.verify(edited, None), "signature"), ["ERROR"])
+        edited = self.signed.replace("security@example.org", "other@example.org")
+        self.assertEqual(self.verify(edited, None, [self.fpr]), ["ERROR"])
 
-    def test_good_detached_signature(self) -> None:
-        self.assertEqual(
-            levels(self.verify(self.body, self.detached), "signature"), ["OK"]
-        )
+    def test_detached_signature_by_trusted_key(self) -> None:
+        self.assertEqual(self.verify(self.body, self.detached, [self.fpr]), ["OK"])
 
     def test_detached_signature_of_other_content_is_error(self) -> None:
-        self.assertEqual(
-            levels(
-                self.verify(
-                    self.body + "Hiring: https://example.org/jobs\n", self.detached
-                ),
-                "signature",
-            ),
-            ["ERROR"],
-        )
+        other = self.body + "Hiring: https://example.org/jobs\n"
+        self.assertEqual(self.verify(other, self.detached, [self.fpr]), ["ERROR"])
 
     def test_unsigned_file_is_info(self) -> None:
-        self.assertEqual(levels(self.verify(self.body, None), "signature"), ["INFO"])
+        self.assertEqual(self.verify(self.body, None), ["INFO"])
+
+    def test_field_appended_after_signature_is_ignored_and_error(self) -> None:
+        tampered = self.signed + "Contact: mailto:attacker@example.net\n"
+        self.assertEqual(
+            CHECK.parse_fields(tampered)["contact"], ["mailto:security@example.org"]
+        )
+        self.assertEqual(levels(body_findings(tampered), "signed"), ["ERROR"])
+
+
+class SignedTextTest(unittest.TestCase):
+    def test_dash_escaped_line_is_unescaped(self) -> None:
+        signed = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n- -----x\nContact: mailto:a@example.org\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        self.assertEqual(
+            CHECK.signed_text(signed), ("-----x\nContact: mailto:a@example.org", "")
+        )
+
+    def test_second_signed_block_is_error(self) -> None:
+        block = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nContact: mailto:a@example.org\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        self.assertEqual(
+            CHECK.signed_text(block + block)[1], "more than one signed block"
+        )
+
+    def test_control_characters_in_remote_values_are_escaped(self) -> None:
+        body = VALID.replace(
+            "Canonical: https://example.org/.well-known/security.txt",
+            "Canonical: https://example.org/x\x1b[2J",
+        )
+        texts = [text for _, text in body_findings(body)]
+        self.assertTrue(any("\\x1b[2J" in text for text in texts), texts)
+        self.assertFalse(any("\x1b" in text for text in texts))
 
 
 if __name__ == "__main__":

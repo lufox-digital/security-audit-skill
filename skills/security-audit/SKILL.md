@@ -4,7 +4,7 @@
 name: security-audit
 description: "Use when conducting security assessments — OWASP Top 10 / API / LLM, CWE Top 25, CVSS scoring — auditing PHP/TYPO3, APIs, frontend, Terraform/K8s/Docker IaC, AWS cloud, AI agent configs, or scanning dependencies. Also use when fixing a reported vulnerability or a repository security advisory."
 license: "(MIT AND CC-BY-SA-4.0). See LICENSE-MIT and LICENSE-CC-BY-SA-4.0"
-compatibility: "Requires uv (runs the hook on Python 3.11 or later), grep, jq, gh CLI."
+compatibility: "Requires uv (runs the hook on Python 3.11 or later), grep, jq, gh CLI; check-security-txt.py needs Python 3.12 or later, and gpg for signature checks."
 metadata:
   author: Lufox Digital GmbH
   version: "2.12.3"
@@ -63,8 +63,10 @@ Security audit patterns (OWASP Top 10, LLM Top 10 2025, CWE Top 25 2025, CVSS v4
 ./scripts/security-audit-dispatcher.sh /path/to/project  # auto-detect stack
 ./scripts/security-audit.sh /path/to/project             # PHP-only
 ./scripts/github-security-audit.sh owner/repo            # GH repo
-"${CLAUDE_SKILL_DIR}/scripts/check-security-txt.py" example.org  # security.txt against RFC 9116
+"${CLAUDE_SKILL_DIR}/scripts/check-security-txt.py" example.org  # RFC 9116; exit 1 = a host has an error
 ```
+
+`${CLAUDE_SKILL_DIR}` is this skill's folder; Claude Code fills it in. Elsewhere, run the commands from the skill folder. Run `check-security-txt.py --help` for its options.
 
 Dispatcher detects the stack from indicator files and runs matching `scripts/scanners/*.sh` (13 ecosystems; see `references/` index).
 

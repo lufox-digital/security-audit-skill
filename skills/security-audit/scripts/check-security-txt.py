@@ -7,15 +7,16 @@
 # ///
 """Check the security.txt of one or more hosts against RFC 9116.
 
-Usage: check-security-txt.py [--json] [--now ISO8601] [--user-agent UA] HOST [HOST ...]
-
 A HOST is a host name (example.org) or a base URL (https://example.org).
 For each host the script reads /.well-known/security.txt and the legacy
 /security.txt, follows redirects, and checks the fields RFC 9116 defines.
 When gpg is installed, it verifies a clear-signed file, or a detached
 signature at <file URL>.asc, with the key from the first https Encryption
-field. A bot wall can answer differently per user agent: compare two
-runs with different --user-agent values before a finding rests on one.
+field. A key the file names is only self-consistent: pass --fingerprint
+with a fingerprint from a source you trust. For a clear-signed file only
+the signed text counts. A bot wall can answer differently per user
+agent: compare two runs with different --user-agent values before a
+finding rests on one.
 Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
 """
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -63,7 +65,7 @@ class Report:
     findings: list[tuple[str, str]] = field(default_factory=list)
 
     def add(self, level: str, text: str) -> None:
-        self.findings.append((level, text))
+        self.findings.append((level, clean(text, 400)))
 
     @property
     def has_error(self) -> bool:
@@ -90,18 +92,64 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
         return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
 
 
+SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
+SIGNATURE_HEADER = "-----BEGIN PGP SIGNATURE-----"
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean(value: str, limit: int = 200) -> str:
+    """Return remote text safe to print: control characters escaped, length capped."""
+    shown = CONTROL.sub(lambda match: f"\\x{ord(match.group()):02x}", value)
+    return shown if len(shown) <= limit else shown[:limit] + "..."
+
+
+def signed_text(body: str) -> tuple[str, str]:
+    """Return (text whose fields count, problem).
+
+    For a cleartext-signed file only the signed part counts (RFC 9116
+    section 2.3); text outside it is a problem, as is a second signed block.
+    """
+    if SIGNED_HEADER not in body:
+        return body, ""
+    lines = body.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == SIGNED_HEADER)
+    end = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if i > start and line.strip() == SIGNATURE_HEADER
+        ),
+        None,
+    )
+    if end is None:
+        return "", "signed block has no signature"
+    first = start + 1
+    while first < end and lines[first].strip():
+        first += 1  # armor headers such as Hash: end at the first blank line
+    signed = [line.removeprefix("- ") for line in lines[first + 1 : end]]
+    sig_end = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if i > end and line.strip().startswith("-----END PGP SIGNATURE")
+        ),
+        len(lines) - 1,
+    )
+    outside = [line for line in lines[:start] + lines[sig_end + 1 :] if line.strip()]
+    problem = ""
+    if any(line.strip() == SIGNED_HEADER for line in lines[end:]):
+        problem = "more than one signed block"
+    elif outside:
+        problem = f"{len(outside)} non-blank line(s) outside the signed block"
+    return "\n".join(signed), problem
+
+
 def parse_fields(body: str) -> dict[str, list[str]]:
-    """Return the field values of a security.txt body, signature block removed."""
+    """Return the field values of a security.txt body; signed files count only signed text."""
     fields: dict[str, list[str]] = {}
-    in_signature = False
-    for line in body.splitlines():
+    for line in signed_text(body)[0].splitlines():
         stripped = line.strip()
-        if stripped.startswith("-----BEGIN PGP SIGNATURE"):
-            in_signature = True
-        if stripped.startswith("-----END PGP SIGNATURE"):
-            in_signature = False
-            continue
-        if in_signature or not stripped or stripped.startswith(("#", "-----", "Hash:")):
+        if not stripped or stripped.startswith("#"):
             continue
         name, sep, value = stripped.partition(":")
         if sep:
@@ -147,6 +195,9 @@ def check_response(report: Report, response: Response) -> bool:
 def check_body(
     report: Report, body: str, retrieved_from: list[str], now: dt.datetime
 ) -> dict[str, list[str]]:
+    problem = signed_text(body)[1]
+    if problem:
+        report.add("ERROR", f"{problem}; only the signed text counts (section 2.3)")
     fields = parse_fields(body)
     if not fields.get("contact"):
         report.add("ERROR", "Contact missing (section 2.5.3)")
@@ -195,8 +246,15 @@ def check_body(
     return fields
 
 
+def fingerprints_from(values: list[str]) -> set[str]:
+    return {value.replace(" ", "").upper() for value in values}
+
+
 def verify_signature(
-    report: Report, response: Response, fields: dict[str, list[str]]
+    report: Report,
+    response: Response,
+    fields: dict[str, list[str]],
+    trusted: list[str] | None = None,
 ) -> None:
     gpg = shutil.which("gpg")
     clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
@@ -230,7 +288,7 @@ def verify_signature(
         )
         return
     with tempfile.TemporaryDirectory() as home:
-        base = [gpg, "--homedir", home, "--batch", "--quiet"]
+        base = [gpg, "--homedir", home, "--batch", "--quiet", "--status-fd", "1"]
         subprocess.run(
             [*base, "--import"],
             input=key.body,
@@ -251,21 +309,52 @@ def verify_signature(
             ]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
     kind = "detached" if detached is not None else "cleartext"
-    if result.returncode == 0:
-        report.add("OK", f"{kind} signature verifies with the key from {key.url}")
-    else:
+    signers: set[str] = set()
+    primary = ""
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if result.returncode == 0 and parts[:2] == ["[GNUPG:]", "VALIDSIG"]:
+            signers.update(part.upper() for part in (parts[2], parts[-1]))
+            primary = parts[-1].upper()
+    if not signers:
         report.add(
             "ERROR", f"{kind} signature does not verify with the key from {key.url}"
         )
+        return
+    signer = primary
+    named = {
+        value.removeprefix("openpgp4fpr:")
+        for value in fields.get("encryption", [])
+        if value.lower().startswith("openpgp4fpr:")
+    }
+    if trusted:
+        if signers & fingerprints_from(trusted):
+            report.add("OK", f"{kind} signature by the trusted key {signer}")
+        else:
+            report.add(
+                "ERROR",
+                f"{kind} signature by key {signer}, which is not a --fingerprint value",
+            )
+    elif signers & fingerprints_from(list(named)):
+        report.add(
+            "WARN",
+            f"{kind} signature by key {signer}, which the file names itself; "
+            "only self-consistent, pass --fingerprint with a fingerprint you trust",
+        )
+    else:
+        report.add(
+            "ERROR",
+            f"{kind} signature by key {signer}, which no openpgp4fpr field names",
+        )
 
 
-def check_host(host: str, now: dt.datetime) -> Report:
+def check_host(host: str, now: dt.datetime, trusted: list[str] | None = None) -> Report:
     base = host.rstrip("/") if "://" in host else f"https://{host}"
     report = Report(base)
     main = fetch(base + WELL_KNOWN)
     if check_response(report, main):
         fields = check_body(report, main.body, [main.url, main.final_url], now)
-        verify_signature(report, main, fields)
+        verify_signature(report, main, fields, trusted)
     legacy = fetch(base + LEGACY)
     if (
         legacy.status == 200
@@ -295,7 +384,9 @@ def check_host(host: str, now: dt.datetime) -> Report:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("hosts", nargs="+", metavar="HOST")
     parser.add_argument("--json", action="store_true", help="print one JSON array")
     parser.add_argument(
@@ -304,12 +395,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--user-agent", default=USER_AGENT[0], help="User-Agent header of every request"
     )
+    parser.add_argument(
+        "--fingerprint",
+        action="append",
+        default=[],
+        help="OpenPGP fingerprint you trust for the signature; repeat for several",
+    )
     args = parser.parse_args(argv)
     USER_AGENT[0] = args.user_agent
     now = parse_time(args.now) if args.now else dt.datetime.now(dt.UTC)
     if now is None:
         parser.error("--now needs an RFC 3339 date-time with offset")
-    reports = [check_host(host, now) for host in args.hosts]
+    reports = [check_host(host, now, args.fingerprint) for host in args.hosts]
     if args.json:
         print(
             json.dumps(
@@ -326,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         for r in reports:
-            print(r.host)
+            print(clean(r.host))
             for level, text in r.findings:
                 print(f"  {level:5} {text}")
     return 1 if any(r.has_error for r in reports) else 0
