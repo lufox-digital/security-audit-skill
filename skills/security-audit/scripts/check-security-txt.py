@@ -270,6 +270,9 @@ def verify_signature(
     if gpg is None:
         report.add("INFO", "signature present, not verified: gpg not installed")
         return
+    if clear_signed and signed_text(response.body)[1]:
+        report.add("ERROR", "signature not verified: the cleartext block is malformed")
+        return
     key_urls = [
         value for value in fields.get("encryption", []) if value.startswith("https://")
     ]
@@ -299,6 +302,8 @@ def verify_signature(
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
         plain_path = Path(home, "plain.txt")
+        # --decrypt only on one well-formed cleartext block: such a file holds no
+        # compressed packet, so the plaintext cannot be larger than the body.
         command = [*base, "--output", str(plain_path), "--decrypt", str(file_path)]
         if detached is not None:
             Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
@@ -308,12 +313,13 @@ def verify_signature(
                 str(Path(home, "security.txt.asc")),
                 str(file_path),
             ]
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-        plain = (
-            plain_path.read_text(encoding="utf-8", errors="replace")
-            if detached is None and plain_path.exists()
-            else None
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=60
         )
+        plain = None
+        if detached is None and plain_path.exists():
+            with plain_path.open(encoding="utf-8", errors="replace") as handle:
+                plain = handle.read(len(response.body) + 1)
     if plain is not None:
         ours = signed_text(response.body)[0].splitlines()
         theirs = [line.rstrip() for line in plain.splitlines()]

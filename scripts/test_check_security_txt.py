@@ -266,6 +266,10 @@ class SignatureTest(unittest.TestCase):
         other = self.body + "Hiring: https://example.org/jobs\n"
         self.assertEqual(self.verify(other, self.detached, [self.fpr]), ["ERROR"])
 
+    def test_malformed_cleartext_block_is_not_given_to_gpg(self) -> None:
+        tampered = "Contact: mailto:x@example.net\n" + self.signed
+        self.assertEqual(self.verify(tampered, None, [self.fpr]), ["ERROR"])
+
     def test_unsigned_file_is_info(self) -> None:
         self.assertEqual(self.verify(self.body, None), ["INFO"])
 
