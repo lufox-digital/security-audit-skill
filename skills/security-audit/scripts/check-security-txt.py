@@ -11,8 +11,8 @@ A HOST is a host name (example.org) or a base URL (https://example.org).
 For each host the script reads /.well-known/security.txt and the legacy
 /security.txt, follows redirects, and checks the fields RFC 9116 defines.
 When gpg is installed, it verifies a clear-signed file, or a detached
-signature at <file URL>.asc, with the key from the first https Encryption
-field. A key the file names is only self-consistent: pass --fingerprint
+signature at <file URL>.asc, with the keys from the https Encryption
+fields. A key the file names is only self-consistent: pass --fingerprint
 with a fingerprint from a source you trust. For a clear-signed file only
 the signed text counts. A bot wall can answer differently per user
 agent: compare two runs with different --user-agent values before a
@@ -331,13 +331,14 @@ def fingerprints_from(values: list[str]) -> set[str]:
     return {value.replace(" ", "").upper() for value in values}
 
 
-def import_first_key(base: list[str], key_urls: list[str]) -> Response | None:
-    """Import the first key that an https Encryption URL serves and gpg accepts."""
+def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
+    """Import every key the https Encryption URLs serve; return the URLs gpg took."""
+    imported: list[str] = []
     for url in key_urls:
         answer = fetch(url)
         if answer.status != 200 or "BEGIN PGP PUBLIC KEY" not in answer.body:
             continue
-        imported = subprocess.run(
+        result = subprocess.run(
             [*base, "--status-fd", "1", "--import"],
             input=answer.body,
             text=True,
@@ -345,9 +346,9 @@ def import_first_key(base: list[str], key_urls: list[str]) -> Response | None:
             check=False,
             timeout=60,
         )
-        if "[GNUPG:] IMPORT_OK" in imported.stdout:
-            return answer
-    return None
+        if "[GNUPG:] IMPORT_OK" in result.stdout:
+            imported.append(url)
+    return imported
 
 
 def verify_signature(
@@ -378,8 +379,8 @@ def verify_signature(
     ]
     with tempfile.TemporaryDirectory() as home:
         base = [gpg, "--homedir", home, "--batch", "--quiet"]
-        key = import_first_key(base, key_urls)
-        if key is None:
+        imported = import_keys(base, key_urls)
+        if not imported:
             report.add(
                 "WARN",
                 "signature present, not verified: no Encryption URL served a key "
@@ -435,7 +436,8 @@ def verify_signature(
                 primary = parts[-1].upper()
     if not signers:
         report.add(
-            "ERROR", f"{kind} signature does not verify with the key from {key.url}"
+            "ERROR",
+            f"{kind} signature does not verify with the keys from {', '.join(imported)}",
         )
         return
     signer = primary

@@ -273,6 +273,7 @@ class SignatureTest(unittest.TestCase):
             CHECK.verify_signature(
                 report, response, CHECK.parse_fields(served), trusted
             )
+            self.last_text = " ".join(text for _, text in report.findings)
             return levels(report.findings, "signature")
         finally:
             CHECK.fetch = original
@@ -308,6 +309,7 @@ class SignatureTest(unittest.TestCase):
         keys = {"/key.asc": self.revoked_key}
         found = self.verify(self.revoked_signed, None, [self.revoked_fpr], keys)
         self.assertEqual(found, ["ERROR"])
+        self.assertIn("revoked", self.last_text)
 
     def test_signature_by_expired_key_is_warning(self) -> None:
         keys = {"/key.asc": self.expired_key}
@@ -321,6 +323,15 @@ class SignatureTest(unittest.TestCase):
         )
         signed = self.gpg_run("--clearsign", data=body)
         keys = {"/nouid.asc": self.nouid_key, "/key.asc": self.public_key}
+        self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
+
+    def test_signer_listed_after_another_key_verifies(self) -> None:
+        body = VALID + (
+            "Encryption: https://example.org/old.asc\n"
+            "Encryption: https://example.org/key.asc\n"
+        )
+        signed = self.gpg_run("--clearsign", data=body)
+        keys = {"/old.asc": self.expired_key, "/key.asc": self.public_key}
         self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
 
     def test_no_importable_key_is_warning(self) -> None:
