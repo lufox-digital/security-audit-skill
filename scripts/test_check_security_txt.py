@@ -221,15 +221,46 @@ class SignatureTest(unittest.TestCase):
         cls.signed = run("--clearsign", data=cls.body)
         cls.named_signed = run("--clearsign", data=cls.named_body)
         cls.detached = run("--armor", "--detach-sign", data=cls.body)
+        cls.gpg_run = staticmethod(run)
+
+        def new_key(uid: str, *extra: str) -> str:
+            run(*extra, "--quick-gen-key", uid, "rsa2048", "sign", "1d")
+            return next(
+                line.split(":")[9]
+                for line in run("--with-colons", "--fingerprint", uid).splitlines()
+                if line.startswith("fpr:")
+            )
+
+        cls.nouid_key = run(
+            "--armor", "--export-filter", "keep-uid=uid=nomatch", "--export", cls.fpr
+        )
+        old = "--faked-system-time=20200101T000000!"
+        cls.expired_fpr = new_key("expired <expired@example.org>", old)
+        cls.expired_signed = run(
+            old, "--local-user", cls.expired_fpr, "--clearsign", data=cls.body
+        )
+        cls.expired_key = run("--armor", "--export", cls.expired_fpr)
+        cls.revoked_fpr = new_key("revoked <revoked@example.org>")
+        cls.revoked_signed = run(
+            "--local-user", cls.revoked_fpr, "--clearsign", data=cls.body
+        )
+        rev = Path(cls.home.name, "openpgp-revocs.d", f"{cls.revoked_fpr}.rev")
+        run("--import", data=rev.read_text().replace(":-----BEGIN", "-----BEGIN"))
+        cls.revoked_key = run("--armor", "--export", cls.revoked_fpr)
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.home.cleanup()
 
-    def verify(self, served: str, asc: str | None, trusted=None) -> list[str]:
+    def verify(
+        self, served: str, asc: str | None, trusted=None, keys=None
+    ) -> list[str]:
+        keys = keys or {"/key.asc": self.public_key}
+
         def fake_fetch(url: str, timeout: float = 20.0):
-            if url.endswith("/key.asc"):
-                return CHECK.Response(url, 200, "text/plain", url, self.public_key)
+            for suffix, key in keys.items():
+                if url.endswith(suffix):
+                    return CHECK.Response(url, 200, "text/plain", url, key)
             if url.endswith(".asc") and asc is not None:
                 return CHECK.Response(url, 200, "text/plain", url, asc)
             return CHECK.Response(url, 404, "text/html", url, "")
@@ -272,6 +303,29 @@ class SignatureTest(unittest.TestCase):
     def test_malformed_cleartext_block_is_not_given_to_gpg(self) -> None:
         tampered = "Contact: mailto:x@example.net\n" + self.signed
         self.assertEqual(self.verify(tampered, None, [self.fpr]), ["ERROR"])
+
+    def test_signature_by_revoked_key_is_error(self) -> None:
+        keys = {"/key.asc": self.revoked_key}
+        found = self.verify(self.revoked_signed, None, [self.revoked_fpr], keys)
+        self.assertEqual(found, ["ERROR"])
+
+    def test_signature_by_expired_key_is_warning(self) -> None:
+        keys = {"/key.asc": self.expired_key}
+        found = self.verify(self.expired_signed, None, [self.expired_fpr], keys)
+        self.assertEqual(found, ["WARN"])
+
+    def test_key_gpg_cannot_import_is_skipped_for_the_next(self) -> None:
+        body = VALID + (
+            "Encryption: https://example.org/nouid.asc\n"
+            "Encryption: https://example.org/key.asc\n"
+        )
+        signed = self.gpg_run("--clearsign", data=body)
+        keys = {"/nouid.asc": self.nouid_key, "/key.asc": self.public_key}
+        self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
+
+    def test_no_importable_key_is_warning(self) -> None:
+        keys = {"/key.asc": self.nouid_key}
+        self.assertEqual(self.verify(self.signed, None, [self.fpr], keys), ["WARN"])
 
     def test_unsigned_file_is_info(self) -> None:
         self.assertEqual(self.verify(self.body, None), ["INFO"])
@@ -338,8 +392,8 @@ class SignedTextTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
-        self.assertEqual(answer.body, "")
-        self.assertNotEqual(answer.status, 200)
+        self.assertEqual(answer.status, 302)
+        self.assertEqual(answer.error, "")
 
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host

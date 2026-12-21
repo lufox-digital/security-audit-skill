@@ -331,6 +331,25 @@ def fingerprints_from(values: list[str]) -> set[str]:
     return {value.replace(" ", "").upper() for value in values}
 
 
+def import_first_key(base: list[str], key_urls: list[str]) -> Response | None:
+    """Import the first key that an https Encryption URL serves and gpg accepts."""
+    for url in key_urls:
+        answer = fetch(url)
+        if answer.status != 200 or "BEGIN PGP PUBLIC KEY" not in answer.body:
+            continue
+        imported = subprocess.run(
+            [*base, "--status-fd", "1", "--import"],
+            input=answer.body,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if "[GNUPG:] IMPORT_OK" in imported.stdout:
+            return answer
+    return None
+
+
 def verify_signature(
     report: Report,
     response: Response,
@@ -357,30 +376,16 @@ def verify_signature(
     key_urls = [
         value for value in fields.get("encryption", []) if value.startswith("https://")
     ]
-    key = next(
-        (
-            answer
-            for answer in map(fetch, key_urls)
-            if answer.status == 200 and "BEGIN PGP PUBLIC KEY" in answer.body
-        ),
-        None,
-    )
-    if key is None:
-        report.add(
-            "WARN",
-            "signature present, not verified: no Encryption URL served a public key",
-        )
-        return
     with tempfile.TemporaryDirectory() as home:
         base = [gpg, "--homedir", home, "--batch", "--quiet"]
-        subprocess.run(
-            [*base, "--import"],
-            input=key.body,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60,
-        )
+        key = import_first_key(base, key_urls)
+        if key is None:
+            report.add(
+                "WARN",
+                "signature present, not verified: no Encryption URL served a key "
+                "that gpg could import",
+            )
+            return
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
         if detached is None:
@@ -413,13 +418,21 @@ def verify_signature(
             )
             return
     kind = "detached" if detached is not None else "cleartext"
+    status = [line.split()[1:] for line in result.stdout.splitlines()]
+    names = {parts[0] for parts in status if parts}
+    if names & {"REVKEYSIG", "KEYREVOKED"}:
+        report.add("ERROR", f"{kind} signature by a revoked key; not trusted")
+        return
+    if names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"}:
+        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
+        return
     signers: set[str] = set()
     primary = ""
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if result.returncode == 0 and parts[:2] == ["[GNUPG:]", "VALIDSIG"]:
-            signers.update(part.upper() for part in (parts[2], parts[-1]))
-            primary = parts[-1].upper()
+    if result.returncode == 0 and "GOODSIG" in names:
+        for parts in status:
+            if parts and parts[0] == "VALIDSIG":
+                signers.update(part.upper() for part in (parts[1], parts[-1]))
+                primary = parts[-1].upper()
     if not signers:
         report.add(
             "ERROR", f"{kind} signature does not verify with the key from {key.url}"
