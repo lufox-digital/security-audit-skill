@@ -144,7 +144,9 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
             *served, "", f"body larger than {MAX_BODY:,} bytes; not checked"
         )
     try:
-        return Response(*served, raw.decode("utf-8"))
+        return Response(
+            *served, raw.decode("utf-8-sig")
+        )  # a leading BOM is no field text
     except UnicodeDecodeError as error:
         return Response(
             *served, "", f"body is not valid UTF-8 at byte {error.start} (section 3)"
@@ -546,6 +548,8 @@ def _check_host(
     elif (
         legacy.status == 200
         and legacy.content_type.lower().startswith("text/plain")
+        and not legacy.error
+        and not main.error
         and legacy.body == main.body
     ):
         report.add("OK", f"{LEGACY} serves the same file")

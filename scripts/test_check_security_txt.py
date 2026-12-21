@@ -519,6 +519,25 @@ class SignedTextTest(unittest.TestCase):
         self.assertEqual(answer.status, 302)
         self.assertEqual([path for path in requested if path.startswith("ftp://")], [])
 
+    def test_utf8_byte_order_mark_is_not_part_of_the_first_field(self) -> None:
+        answer = self.fetch_body(b"\xef\xbb\xbf" + VALID.encode())
+        self.assertEqual(answer.error, "")
+        self.assertEqual(levels(body_findings(answer.body), "Contact"), [])
+
+    def test_legacy_path_with_unreadable_body_is_not_the_same_file(self) -> None:
+        base = "https://example.org"
+
+        def fake(url: str, timeout: float = 20.0) -> Any:
+            if url.endswith("/.well-known/security.txt"):
+                return CHECK.Response(url, 404, "text/html", url, "")
+            return CHECK.Response(
+                url, 200, "text/plain", url, "", "body is not valid UTF-8 at byte 3"
+            )
+
+        with mock.patch.object(CHECK, "fetch", side_effect=fake):
+            report = CHECK.check_host(base, NOW)
+        self.assertEqual(levels(report.findings, "serves the same file"), [])
+
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host
         CHECK._check_host = lambda *args: (_ for _ in ()).throw(ValueError("boom"))
