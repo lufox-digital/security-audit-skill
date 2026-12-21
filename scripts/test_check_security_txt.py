@@ -27,7 +27,8 @@ SCRIPT = (
     / "check-security-txt.py"
 )
 SPEC = importlib.util.spec_from_file_location("check_security_txt", SCRIPT)
-assert SPEC is not None and SPEC.loader is not None
+assert SPEC is not None
+assert SPEC.loader is not None
 CHECK: Any = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = CHECK
 SPEC.loader.exec_module(CHECK)

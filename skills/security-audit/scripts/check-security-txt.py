@@ -113,7 +113,7 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
             )
         finally:
             error.close()
-    except (urllib.error.URLError, OSError) as error:
+    except OSError as error:  # URLError is a subclass of OSError
         return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
 
 
