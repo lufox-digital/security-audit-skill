@@ -1,0 +1,627 @@
+#!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Lufox Digital GmbH
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Check the security.txt of one or more hosts against RFC 9116.
+
+A HOST is a host name (example.org) or a base URL (https://example.org).
+For each host the script reads /.well-known/security.txt and the legacy
+/security.txt, follows redirects, and checks the fields RFC 9116 defines.
+When gpg is installed, it verifies a clear-signed file, or a detached
+signature at <file URL>.asc, with the keys from the https Encryption
+fields. A key the file names is only self-consistent: pass --fingerprint
+with a fingerprint from a source you trust. For a clear-signed file only
+the signed text counts. A bot wall can answer differently per user
+agent: compare two runs with different --user-agent values before a
+finding rests on one.
+Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from http.client import HTTPMessage
+from pathlib import Path
+from typing import IO
+
+WELL_KNOWN = "/.well-known/security.txt"
+LEGACY = "/security.txt"
+URI_FIELDS = {
+    "acknowledgments",
+    "canonical",
+    "contact",
+    "encryption",
+    "hiring",
+    "policy",
+}
+ONE_YEAR = dt.timedelta(days=365)
+MAX_BODY = 1_000_000
+RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
+)
+URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:\S+")
+USER_AGENT = ["check-security-txt/1.0"]
+
+
+@dataclass
+class Response:
+    url: str
+    status: int | None
+    content_type: str
+    final_url: str
+    body: str
+    error: str = ""
+
+
+@dataclass
+class Report:
+    host: str
+    findings: list[tuple[str, str]] = field(default_factory=list)
+
+    def add(self, level: str, text: str) -> None:
+        self.findings.append((level, clean(text, 400)))
+
+    @property
+    def has_error(self) -> bool:
+        return any(level == "ERROR" for level, _ in self.findings)
+
+
+HTTPS = "https://"
+WEB_SCHEMES = ("http://", HTTPS)
+
+
+class WebRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to http or https, also when a proxy would carry it."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not newurl.lower().startswith(WEB_SCHEMES):
+            return None  # the 3xx then reaches the caller as an HTTPError
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def web_opener() -> urllib.request.OpenerDirector:
+    """An opener with HTTP and HTTPS only, so no redirect reaches ftp: or file:."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        WebRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def fetch(url: str, timeout: float = 20.0) -> Response:
+    if not url.lower().startswith(WEB_SCHEMES):
+        return Response(url, None, "", url, "", "only http and https URLs are read")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT[0]})
+    try:
+        with web_opener().open(request, timeout=timeout) as answer:
+            raw = answer.read(MAX_BODY + 1)
+            served = (
+                url,
+                answer.status,
+                answer.headers.get("Content-Type", ""),
+                answer.url,
+            )
+    except urllib.error.HTTPError as error:
+        try:
+            return Response(
+                url, error.code, error.headers.get("Content-Type", ""), error.url, ""
+            )
+        finally:
+            error.close()
+    except OSError as error:  # URLError is a subclass of OSError
+        return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
+    if len(raw) > MAX_BODY:
+        return Response(
+            *served, "", f"body larger than {MAX_BODY:,} bytes; not checked"
+        )
+    try:
+        return Response(
+            *served, raw.decode("utf-8-sig")
+        )  # a leading BOM is no field text
+    except UnicodeDecodeError as error:
+        return Response(
+            *served, "", f"body is not valid UTF-8 at byte {error.start} (section 3)"
+        )
+
+
+SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
+SIGNATURE_HEADER = "-----BEGIN PGP SIGNATURE-----"
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean(value: str, limit: int = 200) -> str:
+    """Return remote text safe to print: control characters escaped, length capped."""
+    shown = CONTROL.sub(lambda match: f"\\x{ord(match.group()):02x}", value)
+    return shown if len(shown) <= limit else shown[:limit] + "..."
+
+
+def signed_text(body: str) -> tuple[str, str]:
+    """Return (text whose fields count, problem).
+
+    For a cleartext-signed file only the signed part counts (RFC 9116
+    section 2.3). Text outside it, a second signed block, or an armor line
+    inside the signed part is a problem, because a reader and gpg could
+    disagree on what the signature covers.
+    """
+    lines = [line.rstrip() for line in body.splitlines()]
+    if not any("-----BEGIN PGP" in line for line in lines):
+        return body, ""
+    starts = [i for i, line in enumerate(lines) if line == SIGNED_HEADER]
+    if len(starts) != 1:
+        found = "no" if not starts else "more than one"
+        return "", f"{found} signed-message header on a line of its own"
+    start = starts[0]
+    ends = [i for i, line in enumerate(lines) if i > start and line == SIGNATURE_HEADER]
+    if not ends:
+        return "", "signed block has no signature"
+    end = ends[0]
+    first = start + 1
+    while first < end and lines[first]:
+        first += 1  # armor headers such as Hash: end at the first blank line
+    part = lines[first + 1 : end]
+    if any(line.startswith("-----") for line in part):
+        return "", "armor line inside the signed text"
+    signed = [line.removeprefix("- ") for line in part]
+    sig_ends = [
+        i
+        for i, line in enumerate(lines)
+        if i > end and line == "-----END PGP SIGNATURE-----"
+    ]
+    if not sig_ends:
+        return "", "signature has no end line"
+    sig_end = sig_ends[0]
+    outside = [line for line in lines[:start] + lines[sig_end + 1 :] if line.strip()]
+    if outside or len(ends) > 1:
+        return "\n".join(signed), "content outside the signed block"
+    return "\n".join(signed), ""
+
+
+def parse_fields(body: str) -> dict[str, list[str]]:
+    """Return the field values of a security.txt body; signed files count only signed text."""
+    fields: dict[str, list[str]] = {}
+    for line in signed_text(body)[0].splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, sep, value = stripped.partition(":")
+        if sep:
+            fields.setdefault(name.strip().lower(), []).append(value.strip())
+    return fields
+
+
+def parse_time(value: str) -> dt.datetime | None:
+    if not RFC3339.fullmatch(value):
+        return None  # fromisoformat also reads forms RFC 3339 does not allow
+    try:
+        parsed = dt.datetime.fromisoformat(value.upper())
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def check_response(report: Report, response: Response) -> bool:
+    """Check transport and content type. Return True when a file was served."""
+    if response.status is None:
+        report.add("ERROR", f"{response.url}: no answer ({response.error})")
+        return False
+    where = (
+        response.url
+        if response.final_url == response.url
+        else f"{response.url} -> {response.final_url}"
+    )
+    if response.status != 200:
+        report.add("ERROR", f"{where}: HTTP {response.status}")
+        return False
+    if response.error:
+        report.add("ERROR", f"{where}: {response.error}")
+        return False
+    if not response.final_url.lower().startswith(HTTPS):
+        report.add("ERROR", f"{where}: served without https (RFC 9116 section 3)")
+    media, _, params = response.content_type.partition(";")
+    if media.strip().lower() != "text/plain":
+        report.add(
+            "ERROR",
+            f"{where}: Content-Type {response.content_type or 'missing'}, needs text/plain (section 3)",
+        )
+        return False
+    charsets = [
+        value.strip().strip('"').lower()
+        for name, _, value in (param.partition("=") for param in params.split(";"))
+        if name.strip().lower() == "charset"
+    ]
+    if charsets != ["utf-8"]:
+        report.add("WARN", f"{where}: Content-Type has no charset=utf-8 (section 3)")
+    return True
+
+
+def check_body(
+    report: Report, body: str, retrieved_from: list[str], now: dt.datetime
+) -> dict[str, list[str]]:
+    problem = signed_text(body)[1]
+    if problem:
+        report.add("ERROR", f"{problem}; only the signed text counts (section 2.3)")
+    fields = parse_fields(body)
+    if not fields.get("contact"):
+        report.add("ERROR", "Contact missing (section 2.5.3)")
+    expires = fields.get("expires", [])
+    if len(expires) != 1:
+        report.add(
+            "ERROR",
+            f"Expires must appear exactly once, found {len(expires)} (section 2.5.5)",
+        )
+    else:
+        moment = parse_time(expires[0])
+        if moment is None:
+            report.add(
+                "ERROR",
+                f"Expires {expires[0]!r} is no RFC 3339 date-time (section 2.5.5)",
+            )
+        elif moment <= now:
+            report.add(
+                "ERROR", f"Expires {expires[0]} lies in the past (section 2.5.5)"
+            )
+        elif moment - now > ONE_YEAR:
+            report.add(
+                "WARN",
+                f"Expires {expires[0]} is more than one year ahead (section 2.5.5 recommends less)",
+            )
+    if len(fields.get("preferred-languages", [])) > 1:
+        report.add(
+            "ERROR", "Preferred-Languages appears more than once (section 2.5.8)"
+        )
+    check_uris(report, fields)
+    canonical = fields.get("canonical", [])
+    if canonical and not set(retrieved_from) & set(canonical):
+        report.add(
+            "WARN",
+            f"Canonical {', '.join(canonical)} does not list {retrieved_from[-1]}; "
+            "section 2.5.2 says the contents SHOULD NOT be trusted",
+        )
+    if not fields.get("policy"):
+        report.add(
+            "WARN", "Policy missing; section 3.1 says organizations SHOULD use it"
+        )
+    return fields
+
+
+def check_uris(report: Report, fields: dict[str, list[str]]) -> None:
+    for name in sorted(URI_FIELDS):
+        for value in fields.get(name, []):
+            if not URI.fullmatch(value):
+                report.add("ERROR", f"{name.title()} {value!r} is no URI (section 2.5)")
+            elif value.split(":", 1)[0].lower() == "http":
+                report.add("ERROR", f"{name.title()} {value} must use https")
+
+
+def key_urls(fields: dict[str, list[str]]) -> list[str]:
+    """The https Encryption values, whatever the case of their scheme."""
+    return [
+        value
+        for value in fields.get("encryption", [])
+        if value.lower().startswith(HTTPS)
+    ]
+
+
+def named_fingerprints(fields: dict[str, list[str]]) -> set[str]:
+    """The fingerprints of the openpgp4fpr: Encryption values."""
+    return {
+        value.split(":", 1)[1]
+        for value in fields.get("encryption", [])
+        if value.lower().startswith("openpgp4fpr:")
+    }
+
+
+@dataclass
+class GpgResult:
+    returncode: int
+    stdout: str  # the status lines (--status-fd)
+    output: bytes
+    too_big: bool
+
+
+def _limit_file_size() -> None:
+    """Cap every file the child writes (the status file) at 1 MB."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, 1_000_000))
+
+
+def run_gpg(
+    command: list[str], status_path: Path, limit: int, deadline: float = 60
+) -> GpgResult:
+    """Run gpg with one 60-second deadline, its output capped at limit bytes."""
+    chunks: list[bytes] = []
+    with (
+        status_path.open("w", encoding="utf-8") as status,
+        subprocess.Popen(
+            [
+                *command[:1],
+                "--status-fd",
+                "2",
+                "--max-output",
+                str(limit),
+                *command[1:],
+            ],
+            stdout=subprocess.PIPE,
+            stderr=status,
+            preexec_fn=_limit_file_size,  # noqa: PLW1509 - no threads hold locks here
+        ) as proc,
+    ):
+        assert proc.stdout is not None
+        stdout = proc.stdout
+
+        def read() -> None:
+            chunks.append(stdout.read(limit))
+            chunks.append(stdout.read(1))
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(deadline)
+        killed = reader.is_alive() or len(chunks) < 2 or bool(chunks[1])
+        if killed:
+            proc.kill()
+        returncode = proc.wait()
+        reader.join(5)
+    output = chunks[0] if chunks else b""
+    too_big = killed
+    with status_path.open(encoding="utf-8", errors="replace") as handle:
+        lines = handle.read(100_000)
+    return GpgResult(returncode, lines, output, too_big)
+
+
+def fingerprints_from(values: list[str]) -> set[str]:
+    return {value.replace(" ", "").upper() for value in values}
+
+
+def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
+    """Import every key the https Encryption URLs serve; return the URLs gpg took."""
+    imported: list[str] = []
+    for url in key_urls:
+        answer = fetch(url)
+        if answer.status != 200 or "BEGIN PGP PUBLIC KEY" not in answer.body:
+            continue
+        result = subprocess.run(
+            [*base, "--status-fd", "1", "--import"],
+            input=answer.body,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if "[GNUPG:] IMPORT_OK" in result.stdout:
+            imported.append(url)
+    return imported
+
+
+def verify_signature(
+    report: Report,
+    response: Response,
+    fields: dict[str, list[str]],
+    trusted: list[str] | None = None,
+) -> None:
+    gpg = shutil.which("gpg")
+    clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
+    detached = None if clear_signed else fetch(response.final_url + ".asc")
+    if detached is not None and (
+        detached.status != 200 or "BEGIN PGP SIGNATURE" not in detached.body
+    ):
+        report.add(
+            "INFO",
+            "no signature (section 2.3 recommends an OpenPGP cleartext signature)",
+        )
+        return
+    if gpg is None:
+        report.add("INFO", "signature present, not verified: gpg not installed")
+        return
+    if clear_signed and signed_text(response.body)[1]:
+        report.add("ERROR", "signature not verified: the cleartext block is malformed")
+        return
+    with tempfile.TemporaryDirectory() as home:
+        base = [gpg, "--homedir", home, "--batch", "--quiet"]
+        imported = import_keys(base, key_urls(fields))
+        if not imported:
+            report.add(
+                "WARN",
+                "signature present, not verified: no Encryption URL served a key "
+                "that gpg could import",
+            )
+            return
+        file_path = Path(home, "security.txt")
+        file_path.write_text(response.body, encoding="utf-8")
+        if detached is None:
+            command = [*base, "--output", "-", "--decrypt", str(file_path)]
+        else:
+            Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
+            command = [
+                *base,
+                "--verify",
+                str(Path(home, "security.txt.asc")),
+                str(file_path),
+            ]
+        # gpg's output is read through a pipe and capped at the size of the body:
+        # a signature packet can hold compressed data that expands far beyond it.
+        result = run_gpg(
+            command, Path(home, "status.txt"), len(response.body.encode()) + 1
+        )
+    if result.too_big:
+        report.add(
+            "ERROR", "gpg produced more output than the file holds; not verified"
+        )
+        return
+    if detached is None:
+        ours = signed_text(response.body)[0].splitlines()
+        theirs = result.output.decode("utf-8", "replace").splitlines()
+        if [line.rstrip() for line in ours] != [line.rstrip() for line in theirs]:
+            report.add(
+                "ERROR",
+                "the text gpg verified differs from the text this script parsed",
+            )
+            return
+    kind = "detached" if detached is not None else "cleartext"
+    status = [line.split()[1:] for line in result.stdout.splitlines()]
+    names = {parts[0] for parts in status if parts}
+    if names & {"REVKEYSIG", "KEYREVOKED"}:
+        report.add("ERROR", f"{kind} signature by a revoked key; not trusted")
+        return
+    if names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"}:
+        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
+        return
+    signers: set[str] = set()
+    primary = ""
+    if result.returncode == 0 and "GOODSIG" in names:
+        for parts in status:
+            if parts and parts[0] == "VALIDSIG":
+                signers.update(part.upper() for part in (parts[1], parts[-1]))
+                primary = parts[-1].upper()
+    if not signers:
+        report.add(
+            "ERROR",
+            f"{kind} signature does not verify with the keys from {', '.join(imported)}",
+        )
+        return
+    signer = primary
+    named = named_fingerprints(fields)
+    if trusted:
+        if signers & fingerprints_from(trusted):
+            report.add("OK", f"{kind} signature by the trusted key {signer}")
+        else:
+            report.add(
+                "ERROR",
+                f"{kind} signature by key {signer}, which is not a --fingerprint value",
+            )
+    elif signers & fingerprints_from(list(named)):
+        report.add(
+            "WARN",
+            f"{kind} signature by key {signer}, which the file names itself; "
+            "only self-consistent, pass --fingerprint with a fingerprint you trust",
+        )
+    else:
+        report.add(
+            "ERROR",
+            f"{kind} signature by key {signer}, which no openpgp4fpr field names",
+        )
+
+
+def _check_host(
+    host: str, now: dt.datetime, trusted: list[str] | None = None
+) -> Report:
+    base = host.rstrip("/") if "://" in host else f"https://{host}"
+    report = Report(base)
+    main = fetch(base + WELL_KNOWN)
+    if check_response(report, main):
+        fields = check_body(report, main.body, [main.url, main.final_url], now)
+        verify_signature(report, main, fields, trusted)
+    legacy = fetch(base + LEGACY)
+    if (
+        legacy.status == 200
+        and legacy.final_url != legacy.url
+        and legacy.final_url == main.final_url
+    ):
+        report.add("OK", f"{LEGACY} redirects to the same file")
+    elif (
+        legacy.status == 200
+        and legacy.content_type.lower().startswith("text/plain")
+        and not legacy.error
+        and not main.error
+        and legacy.body == main.body
+    ):
+        report.add("OK", f"{LEGACY} serves the same file")
+    elif legacy.status in (404, 410):
+        report.add(
+            "INFO", f"{LEGACY}: HTTP {legacy.status} (the legacy path is optional)"
+        )
+    else:
+        report.add(
+            "WARN",
+            f"{LEGACY}: HTTP {legacy.status}, {legacy.content_type or 'no Content-Type'}, "
+            f"final URL {legacy.final_url}; serve the same file, redirect, or answer 404",
+        )
+    if not report.has_error:
+        report.add("OK", "no RFC 9116 error")
+    return report
+
+
+def check_host(host: str, now: dt.datetime, trusted: list[str] | None = None) -> Report:
+    try:
+        return _check_host(host, now, trusted)
+    except Exception as error:  # noqa: BLE001 - a hostile answer must not stop the other hosts
+        report = Report(host)
+        report.add("ERROR", f"check aborted: {type(error).__name__}: {error}")
+        return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("hosts", nargs="+", metavar="HOST")
+    parser.add_argument("--json", action="store_true", help="print one JSON array")
+    parser.add_argument(
+        "--now", help="reference time for Expires (RFC 3339), default: now"
+    )
+    parser.add_argument(
+        "--user-agent", default=USER_AGENT[0], help="User-Agent header of every request"
+    )
+    parser.add_argument(
+        "--fingerprint",
+        action="append",
+        default=[],
+        help="OpenPGP fingerprint you trust for the signature; repeat for several",
+    )
+    args = parser.parse_args(argv)
+    USER_AGENT[0] = args.user_agent
+    now = parse_time(args.now) if args.now else dt.datetime.now(dt.UTC)
+    if now is None:
+        parser.error("--now needs an RFC 3339 date-time with offset")
+    reports = [check_host(host, now, args.fingerprint) for host in args.hosts]
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "host": r.host,
+                        "error": r.has_error,
+                        "findings": [{"level": lv, "text": t} for lv, t in r.findings],
+                    }
+                    for r in reports
+                ],
+                indent=2,
+            )
+        )
+    else:
+        for r in reports:
+            print(clean(r.host))
+            for level, text in r.findings:
+                print(f"  {level:5} {text}")
+    return 1 if any(r.has_error for r in reports) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
