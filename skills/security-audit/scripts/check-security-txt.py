@@ -35,7 +35,9 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from http.client import HTTPMessage
 from pathlib import Path
+from typing import IO
 
 WELL_KNOWN = "/.well-known/security.txt"
 LEGACY = "/security.txt"
@@ -48,6 +50,11 @@ URI_FIELDS = {
     "policy",
 }
 ONE_YEAR = dt.timedelta(days=365)
+MAX_BODY = 1_000_000
+RFC3339 = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
+)
+URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:\S+")
 USER_AGENT = ["check-security-txt/1.0"]
 
 
@@ -74,7 +81,25 @@ class Report:
         return any(level == "ERROR" for level, _ in self.findings)
 
 
-WEB_SCHEMES = ("http://", "https://")
+HTTPS = "https://"
+WEB_SCHEMES = ("http://", HTTPS)
+
+
+class WebRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to http or https, also when a proxy would carry it."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not newurl.lower().startswith(WEB_SCHEMES):
+            return None  # the 3xx then reaches the caller as an HTTPError
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def web_opener() -> urllib.request.OpenerDirector:
@@ -84,7 +109,7 @@ def web_opener() -> urllib.request.OpenerDirector:
         urllib.request.ProxyHandler(),
         urllib.request.HTTPHandler(),
         urllib.request.HTTPSHandler(),
-        urllib.request.HTTPRedirectHandler(),
+        WebRedirectHandler(),
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
     ):
@@ -98,13 +123,12 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT[0]})
     try:
         with web_opener().open(request, timeout=timeout) as answer:
-            raw = answer.read(1_000_000)
-            return Response(
+            raw = answer.read(MAX_BODY + 1)
+            served = (
                 url,
                 answer.status,
                 answer.headers.get("Content-Type", ""),
                 answer.url,
-                raw.decode("utf-8", "replace"),
             )
     except urllib.error.HTTPError as error:
         try:
@@ -115,6 +139,16 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
             error.close()
     except OSError as error:  # URLError is a subclass of OSError
         return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
+    if len(raw) > MAX_BODY:
+        return Response(
+            *served, "", f"body larger than {MAX_BODY:,} bytes; not checked"
+        )
+    try:
+        return Response(*served, raw.decode("utf-8"))
+    except UnicodeDecodeError as error:
+        return Response(
+            *served, "", f"body is not valid UTF-8 at byte {error.start} (section 3)"
+        )
 
 
 SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
@@ -155,14 +189,14 @@ def signed_text(body: str) -> tuple[str, str]:
     if any(line.startswith("-----") for line in part):
         return "", "armor line inside the signed text"
     signed = [line.removeprefix("- ") for line in part]
-    sig_end = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if i > end and line == "-----END PGP SIGNATURE-----"
-        ),
-        len(lines) - 1,
-    )
+    sig_ends = [
+        i
+        for i, line in enumerate(lines)
+        if i > end and line == "-----END PGP SIGNATURE-----"
+    ]
+    if not sig_ends:
+        return "", "signature has no end line"
+    sig_end = sig_ends[0]
     outside = [line for line in lines[:start] + lines[sig_end + 1 :] if line.strip()]
     if outside or len(ends) > 1:
         return "\n".join(signed), "content outside the signed block"
@@ -183,6 +217,8 @@ def parse_fields(body: str) -> dict[str, list[str]]:
 
 
 def parse_time(value: str) -> dt.datetime | None:
+    if not RFC3339.fullmatch(value):
+        return None  # fromisoformat also reads forms RFC 3339 does not allow
     try:
         parsed = dt.datetime.fromisoformat(value.upper())
     except ValueError:
@@ -203,7 +239,10 @@ def check_response(report: Report, response: Response) -> bool:
     if response.status != 200:
         report.add("ERROR", f"{where}: HTTP {response.status}")
         return False
-    if not response.final_url.startswith("https://"):
+    if response.error:
+        report.add("ERROR", f"{where}: {response.error}")
+        return False
+    if not response.final_url.lower().startswith(HTTPS):
         report.add("ERROR", f"{where}: served without https (RFC 9116 section 3)")
     media, _, params = response.content_type.partition(";")
     if media.strip().lower() != "text/plain":
@@ -212,7 +251,12 @@ def check_response(report: Report, response: Response) -> bool:
             f"{where}: Content-Type {response.content_type or 'missing'}, needs text/plain (section 3)",
         )
         return False
-    if "utf-8" not in params.lower():
+    charsets = [
+        value.strip().strip('"').lower()
+        for name, _, value in (param.partition("=") for param in params.split(";"))
+        if name.strip().lower() == "charset"
+    ]
+    if charsets != ["utf-8"]:
         report.add("WARN", f"{where}: Content-Type has no charset=utf-8 (section 3)")
     return True
 
@@ -252,11 +296,7 @@ def check_body(
         report.add(
             "ERROR", "Preferred-Languages appears more than once (section 2.5.8)"
         )
-    for name in sorted(URI_FIELDS):
-        for value in fields.get(name, []):
-            scheme = value.split(":", 1)[0].lower()
-            if scheme == "http":
-                report.add("ERROR", f"{name.title()} {value} must use https")
+    check_uris(report, fields)
     canonical = fields.get("canonical", [])
     if canonical and not set(retrieved_from) & set(canonical):
         report.add(
@@ -269,6 +309,33 @@ def check_body(
             "WARN", "Policy missing; section 3.1 says organizations SHOULD use it"
         )
     return fields
+
+
+def check_uris(report: Report, fields: dict[str, list[str]]) -> None:
+    for name in sorted(URI_FIELDS):
+        for value in fields.get(name, []):
+            if not URI.fullmatch(value):
+                report.add("ERROR", f"{name.title()} {value!r} is no URI (section 2.5)")
+            elif value.split(":", 1)[0].lower() == "http":
+                report.add("ERROR", f"{name.title()} {value} must use https")
+
+
+def key_urls(fields: dict[str, list[str]]) -> list[str]:
+    """The https Encryption values, whatever the case of their scheme."""
+    return [
+        value
+        for value in fields.get("encryption", [])
+        if value.lower().startswith(HTTPS)
+    ]
+
+
+def named_fingerprints(fields: dict[str, list[str]]) -> set[str]:
+    """The fingerprints of the openpgp4fpr: Encryption values."""
+    return {
+        value.split(":", 1)[1]
+        for value in fields.get("encryption", [])
+        if value.lower().startswith("openpgp4fpr:")
+    }
 
 
 @dataclass
@@ -374,12 +441,9 @@ def verify_signature(
     if clear_signed and signed_text(response.body)[1]:
         report.add("ERROR", "signature not verified: the cleartext block is malformed")
         return
-    key_urls = [
-        value for value in fields.get("encryption", []) if value.startswith("https://")
-    ]
     with tempfile.TemporaryDirectory() as home:
         base = [gpg, "--homedir", home, "--batch", "--quiet"]
-        imported = import_keys(base, key_urls)
+        imported = import_keys(base, key_urls(fields))
         if not imported:
             report.add(
                 "WARN",
@@ -441,11 +505,7 @@ def verify_signature(
         )
         return
     signer = primary
-    named = {
-        value.removeprefix("openpgp4fpr:")
-        for value in fields.get("encryption", [])
-        if value.lower().startswith("openpgp4fpr:")
-    }
+    named = named_fingerprints(fields)
     if trusted:
         if signers & fingerprints_from(trusted):
             report.add("OK", f"{kind} signature by the trusted key {signer}")

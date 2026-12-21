@@ -10,6 +10,7 @@
 import datetime as dt
 import http.server
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parent.parent
@@ -146,6 +148,33 @@ class FieldTest(unittest.TestCase):
         )
         self.assertEqual(levels(findings, "Canonical"), [])
 
+    def test_contact_without_value_is_error(self) -> None:
+        body = VALID.replace("Contact: mailto:security@example.org", "Contact:")
+        self.assertEqual(levels(body_findings(body), "Contact"), ["ERROR"])
+
+    def test_contact_without_scheme_is_error(self) -> None:
+        body = VALID.replace("mailto:security@example.org", "security@example.org")
+        self.assertEqual(levels(body_findings(body), "Contact"), ["ERROR"])
+
+    def test_expires_in_basic_format_is_error(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "20270630T235959Z")
+        self.assertEqual(levels(body_findings(body), "RFC 3339"), ["ERROR"])
+
+    def test_expires_with_other_separator_is_error(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "2027-06-30X23:59:59Z")
+        self.assertEqual(levels(body_findings(body), "RFC 3339"), ["ERROR"])
+
+    def test_expires_with_lowercase_t_and_offset_passes(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "2027-06-30t23:59:59+02:00")
+        self.assertEqual(levels(body_findings(body), "Expires"), [])
+
+    def test_encryption_urls_and_fingerprints_ignore_scheme_case(self) -> None:
+        fields = {
+            "encryption": ["HTTPS://example.org/key.asc", "OPENPGP4FPR:ABCD", "dns:x"]
+        }
+        self.assertEqual(CHECK.key_urls(fields), ["HTTPS://example.org/key.asc"])
+        self.assertEqual(CHECK.named_fingerprints(fields), {"ABCD"})
+
     def test_http_policy_is_error(self) -> None:
         body = VALID.replace("https://example.org/policy", "http://example.org/policy")
         self.assertEqual(levels(body_findings(body), "Policy"), ["ERROR"])
@@ -191,6 +220,26 @@ class ResponseTest(unittest.TestCase):
         self.assertEqual(
             levels(self.check(content_type="text/plain"), "charset"), ["WARN"]
         )
+
+    def test_charset_must_match_exactly(self) -> None:
+        for value in (
+            "text/plain; charset=utf-8x",
+            "text/plain; charset=iso-8859-1; note=utf-8",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    levels(self.check(content_type=value), "charset"), ["WARN"]
+                )
+        quoted = self.check(content_type='text/plain; charset="UTF-8"')
+        self.assertEqual(levels(quoted, "charset"), [])
+
+    def test_uppercase_https_final_url_passes(self) -> None:
+        findings = self.check(final_url="HTTPS://example.org/.well-known/security.txt")
+        self.assertEqual(levels(findings, "https"), [])
+
+    def test_fetch_error_on_a_served_file_is_error(self) -> None:
+        findings = self.check(body="", error="body is not valid UTF-8 at byte 3")
+        self.assertEqual(levels(findings, "UTF-8"), ["ERROR"])
 
     def test_not_found_is_error(self) -> None:
         self.assertEqual(levels(self.check(status=404), "HTTP 404"), ["ERROR"])
@@ -362,6 +411,10 @@ class SignedTextTest(unittest.TestCase):
         self.assertEqual(CHECK.signed_text(body)[0], "")
         self.assertTrue(CHECK.signed_text(body)[1])
 
+    def test_signature_without_end_line_is_error(self) -> None:
+        body = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nContact: mailto:a@example.org\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n"
+        self.assertEqual(CHECK.signed_text(body), ("", "signature has no end line"))
+
     def test_gpg_output_beyond_the_limit_is_cut_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             endless = Path(tmp, "endless")
@@ -405,6 +458,66 @@ class SignedTextTest(unittest.TestCase):
             server.server_close()
         self.assertEqual(answer.status, 302)
         self.assertEqual(answer.error, "")
+
+    def serve(self, handler: Any) -> http.server.HTTPServer:
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def fetch_body(self, raw: bytes) -> Any:
+        class Serve(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        server = self.serve(Serve)
+        with mock.patch.dict(os.environ, {"no_proxy": "*"}):
+            return CHECK.fetch(f"http://127.0.0.1:{server.server_port}/x")
+
+    def test_body_beyond_the_read_limit_is_error(self) -> None:
+        with mock.patch.object(CHECK, "MAX_BODY", 20):
+            answer = self.fetch_body(VALID.encode())
+        self.assertEqual(answer.body, "")
+        self.assertIn("larger than", answer.error)
+
+    def test_invalid_utf8_is_error(self) -> None:
+        answer = self.fetch_body(VALID.encode() + b"# \xff\n")
+        self.assertEqual(answer.body, "")
+        self.assertIn("UTF-8", answer.error)
+
+    def test_redirect_to_ftp_through_a_proxy_is_not_followed(self) -> None:
+        requested: list[str] = []
+
+        class Both(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requested.append(self.path)
+                if self.path.startswith("ftp://"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(VALID.encode())
+                    return
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1/security.txt")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        server = self.serve(Both)
+        env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        env["ftp_proxy"] = f"http://127.0.0.1:{server.server_port}"
+        with mock.patch.dict(os.environ, env, clear=True):
+            answer = CHECK.fetch(f"http://127.0.0.1:{server.server_port}/x")
+        self.assertEqual(answer.status, 302)
+        self.assertEqual([path for path in requested if path.startswith("ftp://")], [])
 
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host
