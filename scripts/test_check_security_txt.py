@@ -17,9 +17,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parent.parent
@@ -478,11 +478,11 @@ class SignedTextTest(unittest.TestCase):
                 pass
 
         server = self.serve(Serve)
-        with mock.patch.dict(os.environ, {"no_proxy": "*"}):
+        with unittest.mock.patch.dict(os.environ, {"no_proxy": "*"}):
             return CHECK.fetch(f"http://127.0.0.1:{server.server_port}/x")
 
     def test_body_beyond_the_read_limit_is_error(self) -> None:
-        with mock.patch.object(CHECK, "MAX_BODY", 20):
+        with unittest.mock.patch.object(CHECK, "MAX_BODY", 20):
             answer = self.fetch_body(VALID.encode())
         self.assertEqual(answer.body, "")
         self.assertIn("larger than", answer.error)
@@ -514,7 +514,7 @@ class SignedTextTest(unittest.TestCase):
         server = self.serve(Both)
         env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
         env["ftp_proxy"] = f"http://127.0.0.1:{server.server_port}"
-        with mock.patch.dict(os.environ, env, clear=True):
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
             answer = CHECK.fetch(f"http://127.0.0.1:{server.server_port}/x")
         self.assertEqual(answer.status, 302)
         self.assertEqual([path for path in requested if path.startswith("ftp://")], [])
@@ -534,7 +534,7 @@ class SignedTextTest(unittest.TestCase):
                 url, 200, "text/plain", url, "", "body is not valid UTF-8 at byte 3"
             )
 
-        with mock.patch.object(CHECK, "fetch", side_effect=fake):
+        with unittest.mock.patch.object(CHECK, "fetch", side_effect=fake):
             report = CHECK.check_host(base, NOW)
         self.assertEqual(levels(report.findings, "serves the same file"), [])
 
