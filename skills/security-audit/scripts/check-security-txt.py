@@ -74,10 +74,30 @@ class Report:
         return any(level == "ERROR" for level, _ in self.findings)
 
 
+WEB_SCHEMES = ("http://", "https://")
+
+
+def web_opener() -> urllib.request.OpenerDirector:
+    """An opener with HTTP and HTTPS only, so no redirect reaches ftp: or file:."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPRedirectHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
 def fetch(url: str, timeout: float = 20.0) -> Response:
+    if not url.lower().startswith(WEB_SCHEMES):
+        return Response(url, None, "", url, "", "only http and https URLs are read")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT[0]})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as answer:
+        with web_opener().open(request, timeout=timeout) as answer:
             raw = answer.read(1_000_000)
             return Response(
                 url,
@@ -87,9 +107,12 @@ def fetch(url: str, timeout: float = 20.0) -> Response:
                 raw.decode("utf-8", "replace"),
             )
     except urllib.error.HTTPError as error:
-        return Response(
-            url, error.code, error.headers.get("Content-Type", ""), error.url, ""
-        )
+        try:
+            return Response(
+                url, error.code, error.headers.get("Content-Type", ""), error.url, ""
+            )
+        finally:
+            error.close()
     except (urllib.error.URLError, OSError) as error:
         return Response(url, None, "", url, "", str(getattr(error, "reason", error)))
 

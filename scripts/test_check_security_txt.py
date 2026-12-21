@@ -8,11 +8,13 @@
 """Tests for skills/security-audit/scripts/check-security-txt.py."""
 
 import datetime as dt
+import http.server
 import importlib.util
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -311,6 +313,32 @@ class SignedTextTest(unittest.TestCase):
             result = CHECK.run_gpg([str(stuck)], Path(tmp, "status.txt"), 1000, 1)
         self.assertTrue(result.too_big)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_fetch_reads_only_http_and_https(self) -> None:
+        answer = CHECK.fetch("file:///etc/hostname")
+        self.assertIsNone(answer.status)
+        self.assertEqual(answer.body, "")
+
+    def test_redirect_to_ftp_is_not_followed(self) -> None:
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1/security.txt")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            answer = CHECK.fetch(f"http://127.0.0.1:{server.server_port}/x")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(answer.body, "")
+        self.assertNotEqual(answer.status, 200)
 
     def test_host_check_turns_exception_into_error(self) -> None:
         original = CHECK._check_host
