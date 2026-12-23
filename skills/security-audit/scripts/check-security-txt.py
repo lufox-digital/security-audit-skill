@@ -12,11 +12,16 @@ For each host the script reads /.well-known/security.txt and the legacy
 /security.txt, follows redirects, and checks the fields RFC 9116 defines.
 When gpg is installed, it verifies a clear-signed file, or a detached
 signature at <file URL>.asc, with the keys from the https Encryption
-fields. A key the file names is only self-consistent: pass --fingerprint
-with a fingerprint from a source you trust. For a clear-signed file only
-the signed text counts. A bot wall can answer differently per user
-agent: compare two runs with different --user-agent values before a
-finding rests on one.
+fields. A good signature by such a key is a warning, because the file
+vouches for its own key: pass --fingerprint with a fingerprint from a
+source you trust. It is also a warning when no Encryption URL serves the
+signing key: the content is then unchecked. With --fingerprint, everything
+except a good signature by one of the given keys is an error: also a file
+without a signature, a key that could not be read, and a missing gpg. A
+good signature by a given key that has expired is a warning. For a
+clear-signed file only the signed text counts. A bot wall can answer
+differently per user agent: compare two runs with different --user-agent
+values before a finding rests on one.
 Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
 """
 
@@ -51,6 +56,7 @@ URI_FIELDS = {
 }
 ONE_YEAR = dt.timedelta(days=365)
 MAX_BODY = 1_000_000
+MAX_STATUS = 100_000
 RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
 )
@@ -345,7 +351,7 @@ class GpgResult:
     returncode: int
     stdout: str  # the status lines (--status-fd)
     output: bytes
-    too_big: bool
+    incomplete: bool  # killed, or more output or status than the limits
 
 
 def _limit_file_size() -> None:
@@ -358,19 +364,23 @@ def run_gpg(
 ) -> GpgResult:
     """Run gpg with one 60-second deadline, its output capped at limit bytes."""
     chunks: list[bytes] = []
+    # The status lines get a descriptor of their own: stderr holds text for people,
+    # in which gpg repeats user IDs that the owner of a key chooses.
     with (
-        status_path.open("w", encoding="utf-8") as status,
+        status_path.open("wb") as status,
         subprocess.Popen(
             [
                 *command[:1],
                 "--status-fd",
-                "2",
+                str(status.fileno()),
                 "--max-output",
                 str(limit),
                 *command[1:],
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=status,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(status.fileno(),),
             preexec_fn=_limit_file_size,  # noqa: PLW1509 - no threads hold locks here
         ) as proc,
     ):
@@ -390,10 +400,25 @@ def run_gpg(
         returncode = proc.wait()
         reader.join(5)
     output = chunks[0] if chunks else b""
-    too_big = killed
-    with status_path.open(encoding="utf-8", errors="replace") as handle:
-        lines = handle.read(100_000)
-    return GpgResult(returncode, lines, output, too_big)
+    with status_path.open("rb") as handle:
+        lines = handle.read(MAX_STATUS + 1)
+    # A cut status can lack the line that reports a bad signature.
+    incomplete = killed or returncode < 0 or len(lines) > MAX_STATUS
+    return GpgResult(returncode, lines.decode("utf-8", "replace"), output, incomplete)
+
+
+def status_lines(text: str) -> list[list[str]]:
+    """The words of each gpg status line, without the [GNUPG:] prefix.
+
+    Only a line feed ends a line. gpg escapes it in a user ID, but not U+2028
+    or U+0085, at which str.splitlines() would also split.
+    """
+    prefix = "[GNUPG:] "
+    return [
+        line.removeprefix(prefix).split(" ")
+        for line in text.split("\n")
+        if line.startswith(prefix)
+    ]
 
 
 def fingerprints_from(values: list[str]) -> set[str]:
@@ -409,15 +434,62 @@ def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
             continue
         result = subprocess.run(
             [*base, "--status-fd", "1", "--import"],
-            input=answer.body,
-            text=True,
+            input=answer.body.encode(),
             capture_output=True,
             check=False,
             timeout=60,
         )
-        if "[GNUPG:] IMPORT_OK" in result.stdout:
+        # Bytes, because gpg writes the user ID as it is, also when it is not UTF-8.
+        if b"[GNUPG:] IMPORT_OK" in result.stdout:
             imported.append(url)
     return imported
+
+
+@dataclass
+class ValidSignature:
+    keys: tuple[str, str]  # fingerprints of the signing key and its primary key
+    expired: bool
+
+
+def valid_signatures(status: list[list[str]]) -> list[ValidSignature]:
+    """The cryptographically good signatures, each with its own expiry.
+
+    For each signature gpg writes NEWSIG, then GOODSIG, EXPSIG or EXPKEYSIG,
+    then VALIDSIG. KEYEXPIRED does not count: gpg also writes it for an expired
+    subkey that did not make the signature.
+    """
+    valid: list[ValidSignature] = []
+    verdict = ""
+    for parts in status:
+        if parts[0] == "NEWSIG":
+            verdict = ""
+        elif parts[0] in {"GOODSIG", "EXPSIG", "EXPKEYSIG"}:
+            verdict = parts[0]
+        elif parts[0] == "VALIDSIG" and verdict:
+            keys = (parts[1].upper(), parts[-1].upper())
+            valid.append(ValidSignature(keys, verdict != "GOODSIG"))
+            verdict = ""
+    return valid
+
+
+def signatures_gpg_could_not_check(status: list[list[str]]) -> tuple[list[str], bool]:
+    """The signing keys gpg does not have, and whether another reason occurred.
+
+    gpg writes one line for each signature it could not check:
+    ERRSIG <keyid> <pkalgo> <hashalgo> <sig_class> <time> <rc> <fpr>
+    where rc 9 is a missing public key and fpr can be "-" or absent.
+    """
+    missing: list[str] = []
+    other = False
+    for parts in status:
+        if parts[0] != "ERRSIG":
+            continue
+        if len(parts) > 6 and parts[6] == "9":
+            has_fpr = len(parts) > 7 and parts[7] != "-"
+            missing.append(parts[7] if has_fpr else parts[1])
+        else:
+            other = True
+    return missing, other
 
 
 def verify_signature(
@@ -426,6 +498,10 @@ def verify_signature(
     fields: dict[str, list[str]],
     trusted: list[str] | None = None,
 ) -> None:
+    def unverified(level: str) -> str:
+        """The level of a path on which no given key verified the parsed text."""
+        return "ERROR" if trusted else level
+
     gpg = shutil.which("gpg")
     clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
     detached = None if clear_signed else fetch(response.final_url + ".asc")
@@ -433,12 +509,14 @@ def verify_signature(
         detached.status != 200 or "BEGIN PGP SIGNATURE" not in detached.body
     ):
         report.add(
-            "INFO",
+            unverified("INFO"),
             "no signature (section 2.3 recommends an OpenPGP cleartext signature)",
         )
         return
     if gpg is None:
-        report.add("INFO", "signature present, not verified: gpg not installed")
+        report.add(
+            unverified("INFO"), "signature present, not verified: gpg not installed"
+        )
         return
     if clear_signed and signed_text(response.body)[1]:
         report.add("ERROR", "signature not verified: the cleartext block is malformed")
@@ -448,19 +526,24 @@ def verify_signature(
         imported = import_keys(base, key_urls(fields))
         if not imported:
             report.add(
-                "WARN",
+                unverified("WARN"),
                 "signature present, not verified: no Encryption URL served a key "
                 "that gpg could import",
             )
             return
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
+        # Without --batch: with it, gpg exits at the first expired or bad signature
+        # and leaves the ones after it unseen. The other options keep it from
+        # asking, also for the passphrase of an encrypted packet in the file.
+        verify = [gpg, "--homedir", home, "--no-batch", "--no-tty", "--quiet"]
+        verify += ["--pinentry-mode", "error"]
         if detached is None:
-            command = [*base, "--output", "-", "--decrypt", str(file_path)]
+            command = [*verify, "--output", "-", "--decrypt", str(file_path)]
         else:
             Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
             command = [
-                *base,
+                *verify,
                 "--verify",
                 str(Path(home, "security.txt.asc")),
                 str(file_path),
@@ -470,9 +553,9 @@ def verify_signature(
         result = run_gpg(
             command, Path(home, "status.txt"), len(response.body.encode()) + 1
         )
-    if result.too_big:
+    if result.incomplete:
         report.add(
-            "ERROR", "gpg produced more output than the file holds; not verified"
+            "ERROR", "signature not verified: gpg did not finish within the limits"
         )
         return
     if detached is None:
@@ -485,47 +568,71 @@ def verify_signature(
             )
             return
     kind = "detached" if detached is not None else "cleartext"
-    status = [line.split()[1:] for line in result.stdout.splitlines()]
-    names = {parts[0] for parts in status if parts}
+    status = status_lines(result.stdout)
+    names = {parts[0] for parts in status}
+    does_not_verify = (
+        f"{kind} signature does not verify with the keys from {', '.join(imported)}"
+    )
     if names & {"REVKEYSIG", "KEYREVOKED"}:
         report.add("ERROR", f"{kind} signature by a revoked key; not trusted")
         return
-    if names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"}:
-        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
+    unchecked, unchecked_for_other_reason = signatures_gpg_could_not_check(status)
+    # At a malformed packet gpg stops, so a bad signature after it stays unseen.
+    if names & {"BADSIG", "NODATA", "UNEXPECTED"} or unchecked_for_other_reason:
+        report.add("ERROR", does_not_verify)
         return
-    signers: set[str] = set()
-    primary = ""
-    if result.returncode == 0 and "GOODSIG" in names:
-        for parts in status:
-            if parts and parts[0] == "VALIDSIG":
-                signers.update(part.upper() for part in (parts[1], parts[-1]))
-                primary = parts[-1].upper()
-    if not signers:
+    if unchecked:
+        # Section 2.5.4: the signing key need not be an Encryption key.
+        unread = [url for url in key_urls(fields) if url not in imported]
+        reason = f"; no key could be read from {', '.join(unread)}" if unread else ""
+        # A good signature beside it does cover the content.
+        effect = (
+            ""
+            if "VALIDSIG" in names
+            else "the content is unchecked and an altered file would look the same, "
+            "because "
+        )
         report.add(
-            "ERROR",
-            f"{kind} signature does not verify with the keys from {', '.join(imported)}",
+            unverified("WARN"),
+            f"{kind} signature not verified: {effect}no Encryption URL served the "
+            f"signing key {', '.join(dict.fromkeys(unchecked))}{reason}",
         )
         return
-    signer = primary
-    named = named_fingerprints(fields)
-    if trusted:
-        if signers & fingerprints_from(trusted):
-            report.add("OK", f"{kind} signature by the trusted key {signer}")
-        else:
-            report.add(
-                "ERROR",
-                f"{kind} signature by key {signer}, which is not a --fingerprint value",
-            )
-    elif signers & fingerprints_from(list(named)):
+    valid = valid_signatures(status)
+    # gpg exits 1 for an expired signature, so its exit code counts only when
+    # no expiry explains it.
+    if result.returncode != 0 and not any(sig.expired for sig in valid):
+        valid = []
+    if not valid:
+        report.add("ERROR", does_not_verify)
+        return
+    given = fingerprints_from(trusted or [])
+    by_given_key = [sig for sig in valid if given.intersection(sig.keys)]
+    # With --fingerprint only the signatures by given keys decide, and one that
+    # has not expired is enough. Without it, any expiry is reported.
+    current = [sig for sig in by_given_key if not sig.expired]
+    expired = not current if trusted else any(sig.expired for sig in valid)
+    signer = (current or by_given_key or valid)[0].keys[1]
+    if trusted and not by_given_key:
+        report.add(
+            "ERROR",
+            f"{kind} signature by key {signer}, which is not a --fingerprint value",
+        )
+    elif expired:
+        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
+    elif trusted:
+        report.add("OK", f"{kind} signature by the trusted key {signer}")
+    else:
+        # Section 2.5.4: an Encryption key need not be the signing key, so
+        # openpgp4fpr values that name other keys are no error.
+        named = fingerprints_from(list(named_fingerprints(fields)))
+        others = named and not any(named.intersection(sig.keys) for sig in valid)
+        note = " (the openpgp4fpr values name other keys)" if others else ""
         report.add(
             "WARN",
-            f"{kind} signature by key {signer}, which the file names itself; "
-            "only self-consistent, pass --fingerprint with a fingerprint you trust",
-        )
-    else:
-        report.add(
-            "ERROR",
-            f"{kind} signature by key {signer}, which no openpgp4fpr field names",
+            f"{kind} signature by key {signer}, which the file's own Encryption "
+            f"fields supply{note}; only self-consistent, pass --fingerprint with "
+            "a fingerprint you trust",
         )
 
 
@@ -593,7 +700,9 @@ def main(argv: list[str] | None = None) -> int:
         "--fingerprint",
         action="append",
         default=[],
-        help="OpenPGP fingerprint you trust for the signature; repeat for several",
+        help="OpenPGP fingerprint you trust for the signature; repeat for several. "
+        "Without a good signature by one of them, also when gpg is missing, "
+        "the host has an error",
     )
     args = parser.parse_args(argv)
     USER_AGENT[0] = args.user_agent
