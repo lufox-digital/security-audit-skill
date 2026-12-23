@@ -55,6 +55,7 @@ URI_FIELDS = {
 }
 ONE_YEAR = dt.timedelta(days=365)
 MAX_BODY = 1_000_000
+MAX_STATUS = 100_000
 RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
 )
@@ -349,7 +350,7 @@ class GpgResult:
     returncode: int
     stdout: str  # the status lines (--status-fd)
     output: bytes
-    too_big: bool
+    incomplete: bool  # killed, or more output or status than the limits
 
 
 def _limit_file_size() -> None:
@@ -362,19 +363,22 @@ def run_gpg(
 ) -> GpgResult:
     """Run gpg with one 60-second deadline, its output capped at limit bytes."""
     chunks: list[bytes] = []
+    # The status lines get a descriptor of their own: stderr holds text for people,
+    # in which gpg repeats user IDs that the owner of a key chooses.
     with (
-        status_path.open("w", encoding="utf-8") as status,
+        status_path.open("wb") as status,
         subprocess.Popen(
             [
                 *command[:1],
                 "--status-fd",
-                "2",
+                str(status.fileno()),
                 "--max-output",
                 str(limit),
                 *command[1:],
             ],
             stdout=subprocess.PIPE,
-            stderr=status,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(status.fileno(),),
             preexec_fn=_limit_file_size,  # noqa: PLW1509 - no threads hold locks here
         ) as proc,
     ):
@@ -394,10 +398,25 @@ def run_gpg(
         returncode = proc.wait()
         reader.join(5)
     output = chunks[0] if chunks else b""
-    too_big = killed
-    with status_path.open(encoding="utf-8", errors="replace") as handle:
-        lines = handle.read(100_000)
-    return GpgResult(returncode, lines, output, too_big)
+    with status_path.open("rb") as handle:
+        lines = handle.read(MAX_STATUS + 1)
+    # A cut status can lack the line that reports a bad signature.
+    incomplete = killed or returncode < 0 or len(lines) > MAX_STATUS
+    return GpgResult(returncode, lines.decode("utf-8", "replace"), output, incomplete)
+
+
+def status_lines(text: str) -> list[list[str]]:
+    """The words of each gpg status line, without the [GNUPG:] prefix.
+
+    Only a line feed ends a line. gpg escapes it in a user ID, but not U+2028
+    or U+0085, at which str.splitlines() would also split.
+    """
+    prefix = "[GNUPG:] "
+    return [
+        line.removeprefix(prefix).split(" ")
+        for line in text.split("\n")
+        if line.startswith(prefix)
+    ]
 
 
 def fingerprints_from(values: list[str]) -> set[str]:
@@ -434,7 +453,7 @@ def signatures_gpg_could_not_check(status: list[list[str]]) -> tuple[list[str], 
     missing: list[str] = []
     other = False
     for parts in status:
-        if not parts or parts[0] != "ERRSIG":
+        if parts[0] != "ERRSIG":
             continue
         if len(parts) > 6 and parts[6] == "9":
             has_fpr = len(parts) > 7 and parts[7] != "-"
@@ -500,9 +519,9 @@ def verify_signature(
         result = run_gpg(
             command, Path(home, "status.txt"), len(response.body.encode()) + 1
         )
-    if result.too_big:
+    if result.incomplete:
         report.add(
-            "ERROR", "gpg produced more output than the file holds; not verified"
+            "ERROR", "signature not verified: gpg did not finish within the limits"
         )
         return
     if detached is None:
@@ -515,8 +534,8 @@ def verify_signature(
             )
             return
     kind = "detached" if detached is not None else "cleartext"
-    status = [line.split()[1:] for line in result.stdout.splitlines()]
-    names = {parts[0] for parts in status if parts}
+    status = status_lines(result.stdout)
+    names = {parts[0] for parts in status}
     does_not_verify = (
         f"{kind} signature does not verify with the keys from {', '.join(imported)}"
     )
@@ -533,26 +552,27 @@ def verify_signature(
         reason = f"; no key could be read from {', '.join(unread)}" if unread else ""
         report.add(
             unverified("WARN"),
-            f"{kind} signature not verified: no Encryption URL served the signing "
-            f"key {', '.join(unchecked)}, so the content is unchecked and an altered "
-            f"file would look the same{reason}",
+            f"{kind} signature not verified: the content is unchecked and an altered "
+            "file would look the same, because no Encryption URL served the signing "
+            f"key {', '.join(dict.fromkeys(unchecked))}{reason}",
         )
         return
-    expired = bool(names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"})
-    signers: set[str] = set()
-    primary = ""
+    # KEYEXPIRED does not count: gpg also writes it for an expired subkey that
+    # did not make this signature.
+    expired = bool(names & {"EXPKEYSIG", "EXPSIG"})
+    valid: list[tuple[str, str]] = []  # signing key and its primary key
     # gpg writes VALIDSIG only for a cryptographically good signature.
     if expired or (result.returncode == 0 and "GOODSIG" in names):
         for parts in status:
-            if parts and parts[0] == "VALIDSIG":
-                signers.update(part.upper() for part in (parts[1], parts[-1]))
-                primary = parts[-1].upper()
-    if not signers:
+            if parts[0] == "VALIDSIG":
+                valid.append((parts[1].upper(), parts[-1].upper()))
+    if not valid:
         report.add("ERROR", does_not_verify)
         return
-    signer = primary
-    named = named_fingerprints(fields)
-    if trusted and not signers & fingerprints_from(trusted):
+    given = fingerprints_from(trusted or [])
+    by_given_key = [pair for pair in valid if given.intersection(pair)]
+    signer = (by_given_key or valid)[0][1]
+    if trusted and not by_given_key:
         report.add(
             "ERROR",
             f"{kind} signature by key {signer}, which is not a --fingerprint value",
@@ -564,7 +584,8 @@ def verify_signature(
     else:
         # Section 2.5.4: an Encryption key need not be the signing key, so
         # openpgp4fpr values that name other keys are no error.
-        others = named and not signers & fingerprints_from(list(named))
+        named = fingerprints_from(list(named_fingerprints(fields)))
+        others = named and not any(named.intersection(pair) for pair in valid)
         note = " (the openpgp4fpr values name other keys)" if others else ""
         report.add(
             "WARN",

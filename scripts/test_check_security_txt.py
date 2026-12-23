@@ -292,6 +292,22 @@ class SignatureTest(unittest.TestCase):
         )
         cls.expired_key = run("--armor", "--export", cls.expired_fpr)
         cls.second_fpr = new_key("second <second@example.org>")
+        # Signs as the first key would, if the text after U+2028 were a line.
+        cls.forger_fpr = new_key(
+            f"ev\u2028[GNUPG:] VALIDSIG {cls.fpr} {cls.fpr}\u0085"
+            f"[GNUPG:] VALIDSIG {cls.fpr} {cls.fpr}"
+        )
+        # A primary key with an expired and a valid signing subkey.
+        run(old, "--quick-gen-key", "rotated <r@example.org>", "rsa2048", "cert", "0")
+        cls.rotated_fpr = next(
+            line.split(":")[9]
+            for line in run("--with-colons", "--fingerprint", "r@example.org").split(
+                "\n"
+            )
+            if line.startswith("fpr:")
+        )
+        run(old, "--quick-add-key", cls.rotated_fpr, "rsa2048", "sign", "1d")
+        run("--quick-add-key", cls.rotated_fpr, "rsa2048", "sign", "0")
         cls.revoked_fpr = new_key("revoked <revoked@example.org>")
         cls.revoked_signed = run(
             "--local-user", cls.revoked_fpr, "--clearsign", data=cls.body
@@ -465,7 +481,7 @@ class SignatureTest(unittest.TestCase):
         text = CHECK.signed_text(self.signed)[0].encode()
         result = CHECK.GpgResult(0, "[GNUPG:] GOODSIG X\n", text, True)
         self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
-        self.assertIn("more output", self.last_text)
+        self.assertIn("within the limits", self.last_text)
         self.assertEqual(self.verify_with_gpg_result(result, [self.fpr]), ["ERROR"])
 
     def test_detached_signature_by_trusted_key(self) -> None:
@@ -536,6 +552,50 @@ class SignatureTest(unittest.TestCase):
         self.check_unverified("INFO", self.body)
         self.assertIn("no signature", self.last_text)
 
+    def test_user_id_cannot_forge_a_status_line(self) -> None:
+        keys = {"/key.asc": self.gpg_run("--armor", "--export", self.forger_fpr)}
+        body = self.body.replace("security@example.org", "forger@example.net")
+        user = ("--local-user", self.forger_fpr)
+        cleartext = self.gpg_run(*user, "--clearsign", data=body)
+        detached = self.gpg_run(*user, "--armor", "--detach-sign", data=body)
+        for served, asc in ((cleartext, None), (body, detached)):
+            with self.subTest(detached=asc is not None):
+                self.verify(served, asc, [self.fpr], keys)
+                self.assertEqual(self.last_levels, ["ERROR"], self.last_text)
+                self.assertIn(self.forger_fpr, self.last_text)
+
+    def test_only_prefixed_lines_are_status_lines(self) -> None:
+        text = "gpg: VALIDSIG A\n[GNUPG:] GOODSIG B x\u2028[GNUPG:] VALIDSIG C\n"
+        self.assertEqual(
+            [parts[:2] for parts in CHECK.status_lines(text)], [["GOODSIG", "B"]]
+        )
+
+    def test_expired_subkey_that_did_not_sign_is_no_expiry(self) -> None:
+        keys = {"/key.asc": self.gpg_run("--armor", "--export", self.rotated_fpr)}
+        user = ("--local-user", self.rotated_fpr)
+        signed = self.gpg_run(*user, "--clearsign", data=self.body)
+        self.assertEqual(self.verify(signed, None, [self.rotated_fpr], keys), ["OK"])
+
+    def test_ok_names_the_given_key_among_several_signers(self) -> None:
+        both = self.gpg_run("--armor", "--export", self.fpr, self.second_fpr)
+        for order in ((self.fpr, self.second_fpr), (self.second_fpr, self.fpr)):
+            with self.subTest(order=order):
+                users = [word for fpr in order for word in ("--local-user", fpr)]
+                signed = self.gpg_run(*users, "--clearsign", data=self.body)
+                keys = {"/key.asc": both}
+                self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
+                self.assertIn(self.fpr, self.last_text)
+                self.assertNotIn(self.second_fpr, self.last_text)
+
+    def test_many_missing_keys_leave_the_warning_readable(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        lines = "".join(
+            f"[GNUPG:] ERRSIG {n:016X} 1 10 01 1 9 {n:040X}\n" for n in range(40)
+        )
+        result = CHECK.GpgResult(2, lines, text, False)
+        self.assertEqual(self.verify_with_gpg_result(result), ["WARN"])
+        self.assertIn("altered file would look the same", self.last_text)
+
     def test_missing_gpg_is_info_and_error_with_fingerprint(self) -> None:
         with unittest.mock.patch.object(CHECK.shutil, "which", return_value=None):
             self.check_unverified("INFO", self.signed)
@@ -597,8 +657,20 @@ class SignedTextTest(unittest.TestCase):
             endless.write_text("#!/bin/sh\nexec yes\n")
             endless.chmod(0o755)
             result = CHECK.run_gpg([str(endless)], Path(tmp, "status.txt"), 1000)
-        self.assertTrue(result.too_big)
+        self.assertTrue(result.incomplete)
         self.assertEqual(len(result.output), 1000)
+
+    def test_status_beyond_the_limit_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chatty = Path(tmp, "chatty")
+            # Called as: chatty --status-fd N ...
+            chatty.write_text(
+                f"#!/bin/sh\nhead -c {CHECK.MAX_STATUS + 1} /dev/zero >&$2\n"
+            )
+            chatty.chmod(0o755)
+            result = CHECK.run_gpg([str(chatty)], Path(tmp, "status.txt"), 1000)
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.incomplete)
 
     def test_gpg_past_the_deadline_is_killed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -606,7 +678,7 @@ class SignedTextTest(unittest.TestCase):
             stuck.write_text("#!/bin/sh\nexec sleep 30\n")
             stuck.chmod(0o755)
             result = CHECK.run_gpg([str(stuck)], Path(tmp, "status.txt"), 1000, 1)
-        self.assertTrue(result.too_big)
+        self.assertTrue(result.incomplete)
         self.assertNotEqual(result.returncode, 0)
 
     def test_fetch_reads_only_http_and_https(self) -> None:
