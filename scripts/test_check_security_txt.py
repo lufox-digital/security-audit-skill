@@ -436,6 +436,7 @@ class SignatureTest(unittest.TestCase):
                 signed = self.gpg_run(*users, "--clearsign", data=self.body)
                 self.assertEqual(self.verify(signed, None), ["WARN"])
                 self.assertIn(self.second_fpr, self.last_text)
+                self.assertNotIn("content is unchecked", self.last_text)
                 edited = signed.replace("security@example.org", "other@example.org")
                 self.assertEqual(self.verify(edited, None), ["ERROR"])
                 self.assertIn("does not verify", self.last_text)
@@ -619,7 +620,14 @@ class SignatureTest(unittest.TestCase):
         keys = {"/key.asc": self.gpg_run("--armor", "--export", self.rotated_fpr)}
         user = ("--local-user", self.rotated_fpr)
         signed = self.gpg_run(*user, "--clearsign", data=self.body)
-        self.assertEqual(self.verify(signed, None, [self.rotated_fpr], keys), ["OK"])
+        listing = self.gpg_run("--with-colons", "--fingerprint", self.rotated_fpr)
+        subkey = [ln.split(":")[9] for ln in listing.split("\n") if ln[:4] == "fpr:"][
+            -1
+        ]
+        self.assertNotEqual(subkey, self.rotated_fpr)
+        for given in (self.rotated_fpr, subkey):
+            with self.subTest(given=given):
+                self.assertEqual(self.verify(signed, None, [given], keys), ["OK"])
 
     def test_ok_names_the_given_key_among_several_signers(self) -> None:
         both = self.gpg_run("--armor", "--export", self.fpr, self.second_fpr)

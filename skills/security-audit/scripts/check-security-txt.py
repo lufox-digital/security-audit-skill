@@ -14,13 +14,14 @@ When gpg is installed, it verifies a clear-signed file, or a detached
 signature at <file URL>.asc, with the keys from the https Encryption
 fields. A good signature by such a key is a warning, because the file
 vouches for its own key: pass --fingerprint with a fingerprint from a
-source you trust. With --fingerprint, everything except a good signature
-by one of the given keys is an error: also a file without a signature, a
-key that could not be read, and a missing gpg. Such a signature whose
-key has expired is a warning. For a clear-signed file only the signed
-text counts. A bot wall can answer differently per user agent: compare
-two runs with different --user-agent values before a finding rests on
-one.
+source you trust. It is also a warning when no Encryption URL serves the
+signing key: the content is then unchecked. With --fingerprint, everything
+except a good signature by one of the given keys is an error: also a file
+without a signature, a key that could not be read, and a missing gpg. A
+good signature by a given key that has expired is a warning. For a
+clear-signed file only the signed text counts. A bot wall can answer
+differently per user agent: compare two runs with different --user-agent
+values before a finding rests on one.
 Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
 """
 
@@ -551,11 +552,17 @@ def verify_signature(
         # Section 2.5.4: the signing key need not be an Encryption key.
         unread = [url for url in key_urls(fields) if url not in imported]
         reason = f"; no key could be read from {', '.join(unread)}" if unread else ""
+        # A good signature beside it does cover the content.
+        effect = (
+            ""
+            if "VALIDSIG" in names
+            else "the content is unchecked and an altered file would look the same, "
+            "because "
+        )
         report.add(
             unverified("WARN"),
-            f"{kind} signature not verified: the content is unchecked and an altered "
-            "file would look the same, because no Encryption URL served the signing "
-            f"key {', '.join(dict.fromkeys(unchecked))}{reason}",
+            f"{kind} signature not verified: {effect}no Encryption URL served the "
+            f"signing key {', '.join(dict.fromkeys(unchecked))}{reason}",
         )
         return
     # KEYEXPIRED does not count: gpg also writes it for an expired subkey that
