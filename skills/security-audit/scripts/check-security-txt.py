@@ -14,11 +14,13 @@ When gpg is installed, it verifies a clear-signed file, or a detached
 signature at <file URL>.asc, with the keys from the https Encryption
 fields. A good signature by such a key is a warning, because the file
 vouches for its own key: pass --fingerprint with a fingerprint from a
-source you trust. When no Encryption URL serves the signing key, the
-content is unchecked: a warning, with --fingerprint an error. For a
-clear-signed file only the signed text counts. A bot wall can answer
-differently per user agent: compare two runs with different --user-agent
-values before a finding rests on one.
+source you trust. With --fingerprint, everything except a good signature
+by one of the given keys is an error: also a file without a signature, a
+key that could not be read, and a missing gpg. Such a signature whose
+key has expired is a warning. For a clear-signed file only the signed
+text counts. A bot wall can answer differently per user agent: compare
+two runs with different --user-agent values before a finding rests on
+one.
 Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
 """
 
@@ -448,6 +450,10 @@ def verify_signature(
     fields: dict[str, list[str]],
     trusted: list[str] | None = None,
 ) -> None:
+    def unverified(level: str) -> str:
+        """The level of a path on which no given key verified the parsed text."""
+        return "ERROR" if trusted else level
+
     gpg = shutil.which("gpg")
     clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
     detached = None if clear_signed else fetch(response.final_url + ".asc")
@@ -455,12 +461,14 @@ def verify_signature(
         detached.status != 200 or "BEGIN PGP SIGNATURE" not in detached.body
     ):
         report.add(
-            "INFO",
+            unverified("INFO"),
             "no signature (section 2.3 recommends an OpenPGP cleartext signature)",
         )
         return
     if gpg is None:
-        report.add("INFO", "signature present, not verified: gpg not installed")
+        report.add(
+            unverified("INFO"), "signature present, not verified: gpg not installed"
+        )
         return
     if clear_signed and signed_text(response.body)[1]:
         report.add("ERROR", "signature not verified: the cleartext block is malformed")
@@ -470,7 +478,7 @@ def verify_signature(
         imported = import_keys(base, key_urls(fields))
         if not imported:
             report.add(
-                "WARN",
+                unverified("WARN"),
                 "signature present, not verified: no Encryption URL served a key "
                 "that gpg could import",
             )
@@ -524,18 +532,17 @@ def verify_signature(
         unread = [url for url in key_urls(fields) if url not in imported]
         reason = f"; no key could be read from {', '.join(unread)}" if unread else ""
         report.add(
-            "ERROR" if trusted else "WARN",
+            unverified("WARN"),
             f"{kind} signature not verified: no Encryption URL served the signing "
             f"key {', '.join(unchecked)}, so the content is unchecked and an altered "
             f"file would look the same{reason}",
         )
         return
-    if names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"}:
-        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
-        return
+    expired = bool(names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"})
     signers: set[str] = set()
     primary = ""
-    if result.returncode == 0 and "GOODSIG" in names:
+    # gpg writes VALIDSIG only for a cryptographically good signature.
+    if expired or (result.returncode == 0 and "GOODSIG" in names):
         for parts in status:
             if parts and parts[0] == "VALIDSIG":
                 signers.update(part.upper() for part in (parts[1], parts[-1]))
@@ -545,14 +552,15 @@ def verify_signature(
         return
     signer = primary
     named = named_fingerprints(fields)
-    if trusted:
-        if signers & fingerprints_from(trusted):
-            report.add("OK", f"{kind} signature by the trusted key {signer}")
-        else:
-            report.add(
-                "ERROR",
-                f"{kind} signature by key {signer}, which is not a --fingerprint value",
-            )
+    if trusted and not signers & fingerprints_from(trusted):
+        report.add(
+            "ERROR",
+            f"{kind} signature by key {signer}, which is not a --fingerprint value",
+        )
+    elif expired:
+        report.add("WARN", f"{kind} signature or its key has expired; not trusted")
+    elif trusted:
+        report.add("OK", f"{kind} signature by the trusted key {signer}")
     else:
         # Section 2.5.4: an Encryption key need not be the signing key, so
         # openpgp4fpr values that name other keys are no error.
@@ -630,7 +638,9 @@ def main(argv: list[str] | None = None) -> int:
         "--fingerprint",
         action="append",
         default=[],
-        help="OpenPGP fingerprint you trust for the signature; repeat for several",
+        help="OpenPGP fingerprint you trust for the signature; repeat for several. "
+        "Without a good signature by one of them, also when gpg is missing, "
+        "the host has an error",
     )
     args = parser.parse_args(argv)
     USER_AGENT[0] = args.user_agent

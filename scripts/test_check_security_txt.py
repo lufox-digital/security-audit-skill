@@ -424,9 +424,9 @@ class SignatureTest(unittest.TestCase):
                 self.assertEqual(self.verify(edited, None), ["ERROR"])
                 self.assertIn("does not verify", self.last_text)
 
-    def verify_with_gpg_result(self, result: Any) -> list[str]:
+    def verify_with_gpg_result(self, result: Any, trusted: Any = None) -> list[str]:
         with unittest.mock.patch.object(CHECK, "run_gpg", return_value=result):
-            self.verify(self.signed, None)
+            self.verify(self.signed, None, trusted)
         return self.last_levels
 
     def test_signature_not_checked_for_another_reason_is_error(self) -> None:
@@ -466,6 +466,7 @@ class SignatureTest(unittest.TestCase):
         result = CHECK.GpgResult(0, "[GNUPG:] GOODSIG X\n", text, True)
         self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
         self.assertIn("more output", self.last_text)
+        self.assertEqual(self.verify_with_gpg_result(result, [self.fpr]), ["ERROR"])
 
     def test_detached_signature_by_trusted_key(self) -> None:
         self.assertEqual(self.verify(self.body, self.detached, [self.fpr]), ["OK"])
@@ -486,8 +487,17 @@ class SignatureTest(unittest.TestCase):
 
     def test_signature_by_expired_key_is_warning(self) -> None:
         keys = {"/key.asc": self.expired_key}
-        found = self.verify(self.expired_signed, None, [self.expired_fpr], keys)
-        self.assertEqual(found, ["WARN"])
+        for trusted in ([self.expired_fpr], None):
+            with self.subTest(trusted=trusted):
+                found = self.verify(self.expired_signed, None, trusted, keys)
+                self.assertEqual(found, ["WARN"])
+                self.assertIn("expired", self.last_text)
+
+    def test_signature_by_expired_key_that_is_not_trusted_is_error(self) -> None:
+        keys = {"/key.asc": self.expired_key}
+        found = self.verify(self.expired_signed, None, [self.fpr], keys)
+        self.assertEqual(found, ["ERROR"])
+        self.assertIn("not a --fingerprint value", self.last_text)
 
     def test_key_gpg_cannot_import_is_skipped_for_the_next(self) -> None:
         body = VALID + (
@@ -507,12 +517,54 @@ class SignatureTest(unittest.TestCase):
         keys = {"/old.asc": self.expired_key, "/key.asc": self.public_key}
         self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
 
-    def test_no_importable_key_is_warning(self) -> None:
-        keys = {"/key.asc": self.nouid_key}
-        self.assertEqual(self.verify(self.signed, None, [self.fpr], keys), ["WARN"])
+    def check_unverified(self, level: str, served: str, keys: Any = None) -> None:
+        """level without --fingerprint, ERROR with it."""
+        for trusted, expected in ((None, level), ([self.fpr], "ERROR")):
+            with self.subTest(trusted=trusted):
+                self.verify(served, None, trusted, keys)
+                self.assertEqual(self.last_levels, [expected], self.last_text)
 
-    def test_unsigned_file_is_info(self) -> None:
-        self.assertEqual(self.verify(self.body, None), ["INFO"])
+    def test_no_importable_key_is_warning_and_error_with_fingerprint(self) -> None:
+        self.check_unverified("WARN", self.signed, {"/key.asc": self.nouid_key})
+        self.assertIn("could import", self.last_text)
+
+    def test_key_not_fetched_is_warning_and_error_with_fingerprint(self) -> None:
+        self.check_unverified("WARN", self.signed, {"/other.asc": self.public_key})
+        self.assertIn("could import", self.last_text)
+
+    def test_unsigned_file_is_info_and_error_with_fingerprint(self) -> None:
+        self.check_unverified("INFO", self.body)
+        self.assertIn("no signature", self.last_text)
+
+    def test_missing_gpg_is_info_and_error_with_fingerprint(self) -> None:
+        with unittest.mock.patch.object(CHECK.shutil, "which", return_value=None):
+            self.check_unverified("INFO", self.signed)
+        self.assertIn("gpg not installed", self.last_text)
+
+    def test_every_unverified_path_exits_1_with_fingerprint(self) -> None:
+        def run(served: str, key: str | None, *options: str) -> int:
+            def fake_fetch(url: str, timeout: float = 20.0) -> Any:
+                body = key if url.endswith("/key.asc") else served
+                if body is None or url.endswith("security.txt.asc"):
+                    return CHECK.Response(url, 404, "text/html", url, "")
+                return CHECK.Response(url, 200, "text/plain; charset=utf-8", url, body)
+
+            with (
+                unittest.mock.patch.object(CHECK, "fetch", side_effect=fake_fetch),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                return CHECK.main(["example.org", "--now", NOW.isoformat(), *options])
+
+        trust = ("--fingerprint", self.fpr)
+        self.assertEqual(run(self.signed, self.public_key, *trust), 0)
+        for name, served, key in (
+            ("unsigned", self.body, self.public_key),
+            ("key not served", self.signed, None),
+            ("other key served", self.signed, self.expired_key),
+        ):
+            with self.subTest(name):
+                self.assertEqual(run(served, key), 0)
+                self.assertEqual(run(served, key, *trust), 1)
 
     def test_field_appended_after_signature_is_ignored_and_error(self) -> None:
         tampered = self.signed + "Contact: mailto:attacker@example.net\n"
