@@ -432,13 +432,13 @@ def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
             continue
         result = subprocess.run(
             [*base, "--status-fd", "1", "--import"],
-            input=answer.body,
-            text=True,
+            input=answer.body.encode(),
             capture_output=True,
             check=False,
             timeout=60,
         )
-        if "[GNUPG:] IMPORT_OK" in result.stdout:
+        # Bytes, because gpg writes the user ID as it is, also when it is not UTF-8.
+        if b"[GNUPG:] IMPORT_OK" in result.stdout:
             imported.append(url)
     return imported
 
@@ -543,7 +543,8 @@ def verify_signature(
         report.add("ERROR", f"{kind} signature by a revoked key; not trusted")
         return
     unchecked, unchecked_for_other_reason = signatures_gpg_could_not_check(status)
-    if "BADSIG" in names or unchecked_for_other_reason:
+    # At a malformed packet gpg stops, so a bad signature after it stays unseen.
+    if names & {"BADSIG", "NODATA", "UNEXPECTED"} or unchecked_for_other_reason:
         report.add("ERROR", does_not_verify)
         return
     if unchecked:

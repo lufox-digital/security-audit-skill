@@ -472,6 +472,51 @@ class SignatureTest(unittest.TestCase):
                 self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
                 self.assertIn("does not verify", self.last_text)
 
+    def test_malformed_packet_beside_an_unproven_signature_is_error(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        missing = "[GNUPG:] ERRSIG 0123456789ABCDEF 1 10 01 1 9 -\n"
+        expired = f"[GNUPG:] EXPKEYSIG X\n[GNUPG:] VALIDSIG {self.fpr} {self.fpr}\n"
+        for before in (missing, expired):
+            for stop in ("NODATA 3", "UNEXPECTED 0"):
+                with self.subTest(before=before, stop=stop):
+                    lines = f"{before}[GNUPG:] {stop}\n"
+                    result = CHECK.GpgResult(2, lines, text, False)
+                    for trusted in (None, [self.fpr]):
+                        self.assertEqual(
+                            self.verify_with_gpg_result(result, trusted), ["ERROR"]
+                        )
+
+    def test_expired_signature_is_warning_only_for_a_given_key(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        lines = f"[GNUPG:] EXPSIG X\n[GNUPG:] VALIDSIG {self.fpr} {self.fpr}\n"
+        result = CHECK.GpgResult(0, lines, text, False)
+        for trusted, level in (
+            (None, "WARN"),
+            ([self.fpr], "WARN"),
+            (["0" * 40], "ERROR"),
+        ):
+            with self.subTest(trusted=trusted):
+                self.assertEqual(self.verify_with_gpg_result(result, trusted), [level])
+
+    def test_key_with_a_user_id_that_is_not_utf8_verifies(self) -> None:
+        user_id = b"J\xfcrgen <latin1@example.org>"
+        with tempfile.TemporaryDirectory() as home:
+            gpg = ["gpg", "--homedir", home, "--batch", "--quiet"]
+            gpg += ["--pinentry-mode", "loopback", "--passphrase", "", "--utf8-strings"]
+
+            def run(*args: str | bytes, data: bytes | None = None) -> bytes:
+                return subprocess.run(
+                    [*gpg, *args], input=data, check=True, capture_output=True
+                ).stdout
+
+            run("--quick-gen-key", user_id, "rsa2048", "sign", "never")
+            listing = run("--with-colons", "--fingerprint")
+            self.assertIn(b"\xfc", listing)
+            fpr = listing.split(b"\nfpr:")[1].split(b":")[8].decode()
+            key = run("--armor", "--export").decode()
+            signed = run("--clearsign", data=self.body.encode()).decode()
+        self.assertEqual(self.verify(signed, None, [fpr], {"/key.asc": key}), ["OK"])
+
     def test_text_gpg_verified_differs_from_parsed_text_is_error(self) -> None:
         result = CHECK.GpgResult(0, "[GNUPG:] GOODSIG X\n", b"Contact: x\n", False)
         self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
@@ -670,6 +715,14 @@ class SignedTextTest(unittest.TestCase):
             chatty.chmod(0o755)
             result = CHECK.run_gpg([str(chatty)], Path(tmp, "status.txt"), 1000)
         self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.incomplete)
+
+    def test_gpg_ended_by_a_signal_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            crash = Path(tmp, "crash")
+            crash.write_text("#!/bin/sh\nkill -9 $$\n")
+            crash.chmod(0o755)
+            result = CHECK.run_gpg([str(crash)], Path(tmp, "status.txt"), 1000)
         self.assertTrue(result.incomplete)
 
     def test_gpg_past_the_deadline_is_killed(self) -> None:
