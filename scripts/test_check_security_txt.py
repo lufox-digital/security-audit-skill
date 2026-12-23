@@ -297,6 +297,15 @@ class SignatureTest(unittest.TestCase):
             f"ev\u2028[GNUPG:] VALIDSIG {cls.fpr} {cls.fpr}\u0085"
             f"[GNUPG:] VALIDSIG {cls.fpr} {cls.fpr}"
         )
+        # A key that has not expired, for a signature that has.
+        run(old, "--quick-gen-key", "dated <d@example.org>", "rsa2048", "sign", "0")
+        cls.dated_fpr = next(
+            line.split(":")[9]
+            for line in run("--with-colons", "--fingerprint", "d@example.org").split(
+                "\n"
+            )
+            if line.startswith("fpr:")
+        )
         # A primary key with an expired and a valid signing subkey.
         run(old, "--quick-gen-key", "rotated <r@example.org>", "rsa2048", "cert", "0")
         cls.rotated_fpr = next(
@@ -639,6 +648,81 @@ class SignatureTest(unittest.TestCase):
                 self.assertEqual(self.verify(signed, None, [self.fpr], keys), ["OK"])
                 self.assertIn(self.fpr, self.last_text)
                 self.assertNotIn(self.second_fpr, self.last_text)
+
+    def joined(self, *signatures: str) -> str:
+        """Detached signatures of several signers in one armored block."""
+        gpg = ["gpg", "--homedir", self.home.name, "--batch", "--quiet"]
+
+        def convert(option: str, data: bytes) -> bytes:
+            return subprocess.run(
+                [*gpg, option], input=data, check=True, capture_output=True
+            ).stdout
+
+        packets = b"".join(convert("--dearmor", sig.encode()) for sig in signatures)
+        armored = convert("--enarmor", packets).decode()
+        return armored.replace("PGP ARMORED FILE", "PGP SIGNATURE")
+
+    def test_expiry_counts_per_signature(self) -> None:
+        good = {
+            fpr: self.gpg_run(
+                "--local-user", fpr, "--armor", "--detach-sign", data=self.body
+            )
+            for fpr in (self.fpr, self.second_fpr)
+        }
+        old = "--faked-system-time=20200101T000000!"
+        user = ("--local-user", self.expired_fpr, "--armor", "--detach-sign")
+        expired_key = self.gpg_run(old, *user, data=self.body)
+        expired_signature = self.gpg_run(
+            *(old, "--default-sig-expire", "1d"),
+            *("--local-user", self.dated_fpr, "--armor", "--detach-sign"),
+            data=self.body,
+        )
+        everyone = (self.fpr, self.second_fpr, self.expired_fpr, self.dated_fpr)
+        keys = {"/key.asc": self.gpg_run("--armor", "--export", *everyone)}
+        for name, expired_fpr, expired in (
+            ("key", self.expired_fpr, expired_key),
+            ("signature", self.dated_fpr, expired_signature),
+        ):
+            for case, trusted, level in (
+                ("good key given", [self.fpr], "OK"),
+                ("expired one given", [expired_fpr], "WARN"),
+                ("both given", [expired_fpr, self.fpr], "OK"),
+                ("neither given", [self.second_fpr], "ERROR"),
+                ("no --fingerprint", None, "WARN"),
+            ):
+                for pair in ((good[self.fpr], expired), (expired, good[self.fpr])):
+                    first = "good" if pair[0] != expired else "expired"
+                    with self.subTest(expired=name, case=case, first=first):
+                        asc = self.joined(*pair)
+                        self.verify(self.body, asc, trusted, keys)
+                        self.assertEqual(self.last_levels, [level], self.last_text)
+                        if level == "OK":
+                            self.assertIn(self.fpr, self.last_text)
+            # A bad signature or a missing key beside them is still an error.
+            trusted = [self.fpr, expired_fpr]
+            other = self.gpg_run(
+                *("--local-user", self.second_fpr, "--armor", "--detach-sign"),
+                data=self.body + "x",
+            )
+            without_second = {
+                "/key.asc": self.gpg_run("--armor", "--export", self.fpr, expired_fpr)
+            }
+            for case, third, served in (
+                ("bad", other, keys),
+                ("missing", good[self.second_fpr], without_second),
+            ):
+                for order in ((0, 1, 2), (2, 0, 1), (1, 2, 0)):
+                    with self.subTest(expired=name, case=case, order=order):
+                        three = (good[self.fpr], expired, third)
+                        asc = self.joined(*(three[n] for n in order))
+                        self.verify(self.body, asc, trusted, served)
+                        self.assertEqual(self.last_levels, ["ERROR"], self.last_text)
+
+    def test_validsig_without_a_verdict_of_its_own_does_not_count(self) -> None:
+        validsig = f"VALIDSIG {self.fpr} {self.fpr}".split(" ")
+        self.assertEqual(
+            CHECK.valid_signatures([["GOODSIG", "X"], ["NEWSIG"], validsig]), []
+        )
 
     def test_many_missing_keys_leave_the_warning_readable(self) -> None:
         text = CHECK.signed_text(self.signed)[0].encode()

@@ -377,6 +377,7 @@ def run_gpg(
                 str(limit),
                 *command[1:],
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             pass_fds=(status.fileno(),),
@@ -444,6 +445,33 @@ def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
     return imported
 
 
+@dataclass
+class ValidSignature:
+    keys: tuple[str, str]  # fingerprints of the signing key and its primary key
+    expired: bool
+
+
+def valid_signatures(status: list[list[str]]) -> list[ValidSignature]:
+    """The cryptographically good signatures, each with its own expiry.
+
+    For each signature gpg writes NEWSIG, then GOODSIG, EXPSIG or EXPKEYSIG,
+    then VALIDSIG. KEYEXPIRED does not count: gpg also writes it for an expired
+    subkey that did not make the signature.
+    """
+    valid: list[ValidSignature] = []
+    verdict = ""
+    for parts in status:
+        if parts[0] == "NEWSIG":
+            verdict = ""
+        elif parts[0] in {"GOODSIG", "EXPSIG", "EXPKEYSIG"}:
+            verdict = parts[0]
+        elif parts[0] == "VALIDSIG" and verdict:
+            keys = (parts[1].upper(), parts[-1].upper())
+            valid.append(ValidSignature(keys, verdict != "GOODSIG"))
+            verdict = ""
+    return valid
+
+
 def signatures_gpg_could_not_check(status: list[list[str]]) -> tuple[list[str], bool]:
     """The signing keys gpg does not have, and whether another reason occurred.
 
@@ -505,12 +533,15 @@ def verify_signature(
             return
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
+        # Without --batch: with it, gpg exits at the first expired or bad signature
+        # and leaves the ones after it unseen. --no-tty keeps it from asking.
+        verify = [gpg, "--homedir", home, "--no-batch", "--no-tty", "--quiet"]
         if detached is None:
-            command = [*base, "--output", "-", "--decrypt", str(file_path)]
+            command = [*verify, "--output", "-", "--decrypt", str(file_path)]
         else:
             Path(home, "security.txt.asc").write_text(detached.body, encoding="utf-8")
             command = [
-                *base,
+                *verify,
                 "--verify",
                 str(Path(home, "security.txt.asc")),
                 str(file_path),
@@ -565,21 +596,21 @@ def verify_signature(
             f"signing key {', '.join(dict.fromkeys(unchecked))}{reason}",
         )
         return
-    # KEYEXPIRED does not count: gpg also writes it for an expired subkey that
-    # did not make this signature.
-    expired = bool(names & {"EXPKEYSIG", "EXPSIG"})
-    valid: list[tuple[str, str]] = []  # signing key and its primary key
-    # gpg writes VALIDSIG only for a cryptographically good signature.
-    if expired or (result.returncode == 0 and "GOODSIG" in names):
-        for parts in status:
-            if parts[0] == "VALIDSIG":
-                valid.append((parts[1].upper(), parts[-1].upper()))
+    valid = valid_signatures(status)
+    # gpg exits 1 for an expired signature, so its exit code counts only when
+    # no expiry explains it.
+    if result.returncode != 0 and not any(sig.expired for sig in valid):
+        valid = []
     if not valid:
         report.add("ERROR", does_not_verify)
         return
     given = fingerprints_from(trusted or [])
-    by_given_key = [pair for pair in valid if given.intersection(pair)]
-    signer = (by_given_key or valid)[0][1]
+    by_given_key = [sig for sig in valid if given.intersection(sig.keys)]
+    # With --fingerprint only the signatures by given keys decide, and one that
+    # has not expired is enough. Without it, any expiry is reported.
+    current = [sig for sig in by_given_key if not sig.expired]
+    expired = not current if trusted else any(sig.expired for sig in valid)
+    signer = (current or by_given_key or valid)[0].keys[1]
     if trusted and not by_given_key:
         report.add(
             "ERROR",
@@ -593,7 +624,7 @@ def verify_signature(
         # Section 2.5.4: an Encryption key need not be the signing key, so
         # openpgp4fpr values that name other keys are no error.
         named = fingerprints_from(list(named_fingerprints(fields)))
-        others = named and not any(named.intersection(pair) for pair in valid)
+        others = named and not any(named.intersection(sig.keys) for sig in valid)
         note = " (the openpgp4fpr values name other keys)" if others else ""
         report.add(
             "WARN",
