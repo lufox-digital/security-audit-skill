@@ -7,9 +7,11 @@
 # ///
 """Tests for skills/security-audit/scripts/check-security-txt.py."""
 
+import contextlib
 import datetime as dt
 import http.server
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -289,6 +291,7 @@ class SignatureTest(unittest.TestCase):
             old, "--local-user", cls.expired_fpr, "--clearsign", data=cls.body
         )
         cls.expired_key = run("--armor", "--export", cls.expired_fpr)
+        cls.second_fpr = new_key("second <second@example.org>")
         cls.revoked_fpr = new_key("revoked <revoked@example.org>")
         cls.revoked_signed = run(
             "--local-user", cls.revoked_fpr, "--clearsign", data=cls.body
@@ -323,6 +326,7 @@ class SignatureTest(unittest.TestCase):
                 report, response, CHECK.parse_fields(served), trusted
             )
             self.last_text = " ".join(text for _, text in report.findings)
+            self.last_levels = [level for level, _ in report.findings]
             return levels(report.findings, "signature")
         finally:
             CHECK.fetch = original
@@ -333,8 +337,34 @@ class SignatureTest(unittest.TestCase):
     def test_cleartext_signature_by_key_the_file_names_is_warning(self) -> None:
         self.assertEqual(self.verify(self.named_signed, None), ["WARN"])
 
-    def test_cleartext_signature_by_unnamed_key_is_error(self) -> None:
-        self.assertEqual(self.verify(self.signed, None), ["ERROR"])
+    def test_cleartext_signature_by_key_from_encryption_url_is_warning(self) -> None:
+        self.assertEqual(self.verify(self.signed, None), ["WARN"])
+        self.assertIn(self.fpr, self.last_text)
+        self.assertIn("pass --fingerprint", self.last_text)
+        self.assertNotIn("openpgp4fpr", self.last_text)
+
+    def test_signature_by_key_the_openpgp4fpr_values_do_not_name_is_warning(
+        self,
+    ) -> None:
+        # RFC 9116 section 2.5.4: the Encryption key need not be the signing key.
+        body = self.body + f"Encryption: openpgp4fpr:{'0' * 40}\n"
+        signed = self.gpg_run("--clearsign", "--local-user", self.fpr, data=body)
+        self.assertEqual(self.verify(signed, None), ["WARN"])
+        self.assertIn("openpgp4fpr values name other keys", self.last_text)
+
+    def test_file_signed_by_key_from_encryption_url_exits_0(self) -> None:
+        def fake_fetch(url: str, timeout: float = 20.0) -> Any:
+            body = self.public_key if url.endswith("/key.asc") else self.signed
+            return CHECK.Response(url, 200, "text/plain; charset=utf-8", url, body)
+
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.object(CHECK, "fetch", side_effect=fake_fetch),
+            contextlib.redirect_stdout(out),
+        ):
+            code = CHECK.main(["example.org", "--now", NOW.isoformat()])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("WARN  cleartext signature by key", out.getvalue())
 
     def test_signature_by_other_than_trusted_key_is_error(self) -> None:
         self.assertEqual(self.verify(self.signed, None, ["0" * 40]), ["ERROR"])
@@ -342,6 +372,100 @@ class SignatureTest(unittest.TestCase):
     def test_edited_cleartext_signature_is_error(self) -> None:
         edited = self.signed.replace("security@example.org", "other@example.org")
         self.assertEqual(self.verify(edited, None, [self.fpr]), ["ERROR"])
+
+    def test_edited_signature_by_expired_key_is_error(self) -> None:
+        keys = {"/key.asc": self.expired_key}
+        edited = self.expired_signed.replace("security@example.org", "x@example.org")
+        self.assertEqual(self.verify(edited, None, None, keys), ["ERROR"])
+
+    def test_edited_text_with_served_key_is_error_without_fingerprint(self) -> None:
+        edited = self.signed.replace("security@example.org", "other@example.org")
+        self.assertEqual(self.verify(edited, None), ["ERROR"])
+        self.assertIn("does not verify", self.last_text)
+
+    def test_signing_key_not_served_is_warning_that_content_is_unchecked(self) -> None:
+        keys = {"/key.asc": self.expired_key}
+        self.assertEqual(self.verify(self.signed, None, None, keys), ["WARN"])
+        self.assertIn("not verified", self.last_text)
+        self.assertIn(self.fpr, self.last_text)
+        self.assertIn("content is unchecked", self.last_text)
+        self.assertIn("altered file would look the same", self.last_text)
+        self.assertNotIn("no key could be read", self.last_text)
+
+    def test_signing_key_not_served_is_error_with_fingerprint(self) -> None:
+        keys = {"/key.asc": self.expired_key}
+        self.assertEqual(self.verify(self.signed, None, [self.fpr], keys), ["ERROR"])
+        self.assertIn("content is unchecked", self.last_text)
+
+    def test_unread_key_urls_are_named_when_the_signing_key_is_missing(self) -> None:
+        body = VALID + (
+            "Encryption: https://example.org/gone.pgp\n"
+            "Encryption: https://example.org/nouid.asc\n"
+            "Encryption: https://example.org/old.asc\n"
+        )
+        signed = self.gpg_run("--local-user", self.fpr, "--clearsign", data=body)
+        keys = {"/nouid.asc": self.nouid_key, "/old.asc": self.expired_key}
+        self.assertEqual(self.verify(signed, None, None, keys), ["WARN"])
+        self.assertIn(
+            "no key could be read from https://example.org/gone.pgp, "
+            "https://example.org/nouid.asc",
+            self.last_text,
+        )
+        self.assertNotIn("old.asc", self.last_text)
+
+    def test_bad_signature_beside_a_missing_key_is_error(self) -> None:
+        for order in ((self.fpr, self.second_fpr), (self.second_fpr, self.fpr)):
+            with self.subTest(order=order):
+                users = [word for fpr in order for word in ("--local-user", fpr)]
+                signed = self.gpg_run(*users, "--clearsign", data=self.body)
+                self.assertEqual(self.verify(signed, None), ["WARN"])
+                self.assertIn(self.second_fpr, self.last_text)
+                edited = signed.replace("security@example.org", "other@example.org")
+                self.assertEqual(self.verify(edited, None), ["ERROR"])
+                self.assertIn("does not verify", self.last_text)
+
+    def verify_with_gpg_result(self, result: Any) -> list[str]:
+        with unittest.mock.patch.object(CHECK, "run_gpg", return_value=result):
+            self.verify(self.signed, None)
+        return self.last_levels
+
+    def test_signature_not_checked_for_another_reason_is_error(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        missing = "[GNUPG:] ERRSIG 0123456789ABCDEF 1 10 01 1 9 -\n"
+        self.assertEqual(
+            self.verify_with_gpg_result(CHECK.GpgResult(2, missing, text, False)),
+            ["WARN"],
+        )
+        self.assertIn("0123456789ABCDEF", self.last_text)
+        for line in (
+            "[GNUPG:] ERRSIG 0123456789ABCDEF 1 10 01 1 4 -\n",
+            "[GNUPG:] ERRSIG 0123456789ABCDEF 1 10 01 1 77 -\n",
+            "[GNUPG:] ERRSIG 0123456789ABCDEF\n",
+        ):
+            for lines in (line, line + missing):
+                with self.subTest(lines=lines):
+                    result = CHECK.GpgResult(2, lines, text, False)
+                    self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
+
+    def test_status_without_a_good_signature_is_error(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        valid = f"[GNUPG:] GOODSIG X\n[GNUPG:] VALIDSIG {self.fpr} {self.fpr}\n"
+        for code, lines in ((0, ""), (2, "[GNUPG:] NODATA 4\n"), (1, valid)):
+            with self.subTest(code=code, lines=lines):
+                result = CHECK.GpgResult(code, lines, text, False)
+                self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
+                self.assertIn("does not verify", self.last_text)
+
+    def test_text_gpg_verified_differs_from_parsed_text_is_error(self) -> None:
+        result = CHECK.GpgResult(0, "[GNUPG:] GOODSIG X\n", b"Contact: x\n", False)
+        self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
+        self.assertIn("differs", self.last_text)
+
+    def test_gpg_output_beyond_the_file_size_is_error(self) -> None:
+        text = CHECK.signed_text(self.signed)[0].encode()
+        result = CHECK.GpgResult(0, "[GNUPG:] GOODSIG X\n", text, True)
+        self.assertEqual(self.verify_with_gpg_result(result), ["ERROR"])
+        self.assertIn("more output", self.last_text)
 
     def test_detached_signature_by_trusted_key(self) -> None:
         self.assertEqual(self.verify(self.body, self.detached, [self.fpr]), ["OK"])

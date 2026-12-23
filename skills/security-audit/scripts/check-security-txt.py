@@ -12,11 +12,13 @@ For each host the script reads /.well-known/security.txt and the legacy
 /security.txt, follows redirects, and checks the fields RFC 9116 defines.
 When gpg is installed, it verifies a clear-signed file, or a detached
 signature at <file URL>.asc, with the keys from the https Encryption
-fields. A key the file names is only self-consistent: pass --fingerprint
-with a fingerprint from a source you trust. For a clear-signed file only
-the signed text counts. A bot wall can answer differently per user
-agent: compare two runs with different --user-agent values before a
-finding rests on one.
+fields. A good signature by such a key is a warning, because the file
+vouches for its own key: pass --fingerprint with a fingerprint from a
+source you trust. When no Encryption URL serves the signing key, the
+content is unchecked: a warning, with --fingerprint an error. For a
+clear-signed file only the signed text counts. A bot wall can answer
+differently per user agent: compare two runs with different --user-agent
+values before a finding rests on one.
 Exit status: 0 when no host has an error, 1 otherwise, 2 for usage.
 """
 
@@ -420,6 +422,26 @@ def import_keys(base: list[str], key_urls: list[str]) -> list[str]:
     return imported
 
 
+def signatures_gpg_could_not_check(status: list[list[str]]) -> tuple[list[str], bool]:
+    """The signing keys gpg does not have, and whether another reason occurred.
+
+    gpg writes one line for each signature it could not check:
+    ERRSIG <keyid> <pkalgo> <hashalgo> <sig_class> <time> <rc> <fpr>
+    where rc 9 is a missing public key and fpr can be "-" or absent.
+    """
+    missing: list[str] = []
+    other = False
+    for parts in status:
+        if not parts or parts[0] != "ERRSIG":
+            continue
+        if len(parts) > 6 and parts[6] == "9":
+            has_fpr = len(parts) > 7 and parts[7] != "-"
+            missing.append(parts[7] if has_fpr else parts[1])
+        else:
+            other = True
+    return missing, other
+
+
 def verify_signature(
     report: Report,
     response: Response,
@@ -487,8 +509,26 @@ def verify_signature(
     kind = "detached" if detached is not None else "cleartext"
     status = [line.split()[1:] for line in result.stdout.splitlines()]
     names = {parts[0] for parts in status if parts}
+    does_not_verify = (
+        f"{kind} signature does not verify with the keys from {', '.join(imported)}"
+    )
     if names & {"REVKEYSIG", "KEYREVOKED"}:
         report.add("ERROR", f"{kind} signature by a revoked key; not trusted")
+        return
+    unchecked, unchecked_for_other_reason = signatures_gpg_could_not_check(status)
+    if "BADSIG" in names or unchecked_for_other_reason:
+        report.add("ERROR", does_not_verify)
+        return
+    if unchecked:
+        # Section 2.5.4: the signing key need not be an Encryption key.
+        unread = [url for url in key_urls(fields) if url not in imported]
+        reason = f"; no key could be read from {', '.join(unread)}" if unread else ""
+        report.add(
+            "ERROR" if trusted else "WARN",
+            f"{kind} signature not verified: no Encryption URL served the signing "
+            f"key {', '.join(unchecked)}, so the content is unchecked and an altered "
+            f"file would look the same{reason}",
+        )
         return
     if names & {"EXPKEYSIG", "EXPSIG", "KEYEXPIRED"}:
         report.add("WARN", f"{kind} signature or its key has expired; not trusted")
@@ -501,10 +541,7 @@ def verify_signature(
                 signers.update(part.upper() for part in (parts[1], parts[-1]))
                 primary = parts[-1].upper()
     if not signers:
-        report.add(
-            "ERROR",
-            f"{kind} signature does not verify with the keys from {', '.join(imported)}",
-        )
+        report.add("ERROR", does_not_verify)
         return
     signer = primary
     named = named_fingerprints(fields)
@@ -516,16 +553,16 @@ def verify_signature(
                 "ERROR",
                 f"{kind} signature by key {signer}, which is not a --fingerprint value",
             )
-    elif signers & fingerprints_from(list(named)):
+    else:
+        # Section 2.5.4: an Encryption key need not be the signing key, so
+        # openpgp4fpr values that name other keys are no error.
+        others = named and not signers & fingerprints_from(list(named))
+        note = " (the openpgp4fpr values name other keys)" if others else ""
         report.add(
             "WARN",
-            f"{kind} signature by key {signer}, which the file names itself; "
-            "only self-consistent, pass --fingerprint with a fingerprint you trust",
-        )
-    else:
-        report.add(
-            "ERROR",
-            f"{kind} signature by key {signer}, which no openpgp4fpr field names",
+            f"{kind} signature by key {signer}, which the file's own Encryption "
+            f"fields supply{note}; only self-consistent, pass --fingerprint with "
+            "a fingerprint you trust",
         )
 
 
