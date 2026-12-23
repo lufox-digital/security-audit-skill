@@ -534,8 +534,10 @@ def verify_signature(
         file_path = Path(home, "security.txt")
         file_path.write_text(response.body, encoding="utf-8")
         # Without --batch: with it, gpg exits at the first expired or bad signature
-        # and leaves the ones after it unseen. --no-tty keeps it from asking.
+        # and leaves the ones after it unseen. The other options keep it from
+        # asking, also for the passphrase of an encrypted packet in the file.
         verify = [gpg, "--homedir", home, "--no-batch", "--no-tty", "--quiet"]
+        verify += ["--pinentry-mode", "error"]
         if detached is None:
             command = [*verify, "--output", "-", "--decrypt", str(file_path)]
         else:

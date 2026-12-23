@@ -718,6 +718,46 @@ class SignatureTest(unittest.TestCase):
                         self.verify(self.body, asc, trusted, served)
                         self.assertEqual(self.last_levels, ["ERROR"], self.last_text)
 
+    def test_expired_signature_by_revoked_key_is_error(self) -> None:
+        old = ("--faked-system-time=20200101T000000!", "--default-sig-expire", "1d")
+        with tempfile.TemporaryDirectory() as home:
+            gpg = ["gpg", "--homedir", home, "--batch", "--quiet"]
+            gpg += ["--pinentry-mode", "loopback", "--passphrase", ""]
+
+            def run(*args: str, data: str | None = None) -> str:
+                return subprocess.run(
+                    [*gpg, *args],
+                    input=data,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+
+            run(old[0], "--quick-gen-key", "r <r@example.org>", "rsa2048", "sign", "0")
+            signed = run(*old, "--clearsign", data=self.body)
+            rev = next(Path(home, "openpgp-revocs.d").glob("*.rev"))
+            run("--import", data=rev.read_text().replace(":-----BEGIN", "-----BEGIN"))
+            key = run("--armor", "--export")
+        for trusted in (None, [rev.stem]):
+            with self.subTest(trusted=trusted):
+                found = self.verify(signed, None, trusted, {"/key.asc": key})
+                self.assertEqual(found, ["ERROR"], self.last_text)
+                self.assertIn("revoked", self.last_text)
+
+    def test_gpg_cannot_ask_during_the_verification(self) -> None:
+        for served, asc in ((self.signed, None), (self.body, self.detached)):
+            with (
+                self.subTest(detached=asc is not None),
+                unittest.mock.patch.object(
+                    CHECK, "run_gpg", wraps=CHECK.run_gpg
+                ) as run_gpg,
+            ):
+                self.verify(served, asc, [self.fpr])
+                command = run_gpg.call_args.args[0]
+                self.assertIn("--no-tty", command)
+                mode = command.index("--pinentry-mode")
+                self.assertEqual(command[mode + 1], "error")
+
     def test_validsig_without_a_verdict_of_its_own_does_not_count(self) -> None:
         validsig = f"VALIDSIG {self.fpr} {self.fpr}".split(" ")
         self.assertEqual(
