@@ -61,6 +61,20 @@ RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
 )
 URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:\S+")
+# RFC 5322 section 3.6.8: printable ASCII without the colon.
+FIELD_LINE = re.compile(r"[!-9;-~]+:(.*)")
+# RFC 5646 section 2.1. The regular grandfathered tags match the first pattern.
+LANGUAGE_TAG = re.compile(
+    r"(?:[a-z]{2,3}(?:-[a-z]{3}){0,3}|[a-z]{4,8})"
+    r"(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?"
+    r"(?:-(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*"
+    r"(?:-[0-9a-wyz](?:-[a-z0-9]{2,8})+)*"
+    r"(?:-x(?:-[a-z0-9]{1,8})+)?"
+    r"|x(?:-[a-z0-9]{1,8})+"
+    r"|en-gb-oed|sgn-(?:be-fr|be-nl|ch-de)"
+    r"|i-(?:ami|bnn|default|enochian|hak|klingon|lux|mingo|navajo|pwn|tao|tay|tsu)",
+    re.ASCII | re.IGNORECASE,
+)
 USER_AGENT = ["check-security-txt/1.0"]
 
 
@@ -170,6 +184,20 @@ def clean(value: str, limit: int = 200) -> str:
     return shown if len(shown) <= limit else shown[:limit] + "..."
 
 
+def lines_of(body: str) -> list[str]:
+    """The lines without their end. Only LF or CRLF ends a line (section 2.2).
+
+    str.splitlines() also splits at characters that a comment may hold, such as
+    U+2028.
+    """
+    return [line.removesuffix("\r").rstrip(" \t") for line in body.split("\n")]
+
+
+def armor_in(body: str, armor: str) -> bool:
+    """Whether a line holds the armor text. A comment line is text (section 2.1)."""
+    return any(armor in line for line in lines_of(body) if not line.startswith("#"))
+
+
 def signed_text(body: str) -> tuple[str, str]:
     """Return (text whose fields count, problem).
 
@@ -178,9 +206,9 @@ def signed_text(body: str) -> tuple[str, str]:
     inside the signed part is a problem, because a reader and gpg could
     disagree on what the signature covers.
     """
-    lines = [line.rstrip() for line in body.splitlines()]
-    if not any("-----BEGIN PGP" in line for line in lines):
+    if not armor_in(body, "-----BEGIN PGP"):
         return body, ""
+    lines = lines_of(body)
     starts = [i for i, line in enumerate(lines) if line == SIGNED_HEADER]
     if len(starts) != 1:
         found = "no" if not starts else "more than one"
@@ -214,7 +242,7 @@ def signed_text(body: str) -> tuple[str, str]:
 def parse_fields(body: str) -> dict[str, list[str]]:
     """Return the field values of a security.txt body; signed files count only signed text."""
     fields: dict[str, list[str]] = {}
-    for line in signed_text(body)[0].splitlines():
+    for line in lines_of(signed_text(body)[0]):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -227,9 +255,18 @@ def parse_fields(body: str) -> dict[str, list[str]]:
 def parse_time(value: str) -> dt.datetime | None:
     if not RFC3339.fullmatch(value):
         return None  # fromisoformat also reads forms RFC 3339 does not allow
+    leap = value[17:19] == "60"  # datetime has no second 60
+    if leap:
+        value = value[:17] + "59" + value[19:]
     try:
         parsed = dt.datetime.fromisoformat(value.upper())
-    except ValueError:
+        if leap:
+            parsed += dt.timedelta(seconds=1)
+            # A leap second ends the last day of a month in UTC.
+            after = parsed.astimezone(dt.UTC)
+            if (after.day, after.hour, after.minute, after.second) != (1, 0, 0, 0):
+                return None
+    except (ValueError, OverflowError):
         return None
     return parsed if parsed.tzinfo else None
 
@@ -275,6 +312,7 @@ def check_body(
     problem = signed_text(body)[1]
     if problem:
         report.add("ERROR", f"{problem}; only the signed text counts (section 2.3)")
+    check_lines(report, body)
     fields = parse_fields(body)
     if not fields.get("contact"):
         report.add("ERROR", "Contact missing (section 2.5.3)")
@@ -300,10 +338,7 @@ def check_body(
                 "WARN",
                 f"Expires {expires[0]} is more than one year ahead (section 2.5.5 recommends less)",
             )
-    if len(fields.get("preferred-languages", [])) > 1:
-        report.add(
-            "ERROR", "Preferred-Languages appears more than once (section 2.5.8)"
-        )
+    check_languages(report, fields.get("preferred-languages", []))
     check_uris(report, fields)
     canonical = fields.get("canonical", [])
     if canonical and not set(retrieved_from) & set(canonical):
@@ -317,6 +352,55 @@ def check_body(
             "WARN", "Policy missing; section 3.1 says organizations SHOULD use it"
         )
     return fields
+
+
+def check_lines(report: Report, body: str) -> None:
+    """Warn about lines that the grammar of section 4 does not allow."""
+    if body and not body.endswith("\n"):
+        report.add("WARN", "the last line has no line end (section 2.2)")
+    text = signed_text(body)[0]
+    # The signed part comes without its line ends, so there every CR is a stray one.
+    if "\r" in (text.replace("\r\n", "\n") if text == body else text):
+        report.add(
+            "WARN", "a carriage return that is not part of a line end (section 2.2)"
+        )
+    unknown: list[str] = []
+    no_space: list[str] = []
+    for line in lines_of(text):
+        if not line or line.startswith("#"):
+            continue
+        match = FIELD_LINE.fullmatch(line)
+        if match is None:
+            unknown.append(line)
+        elif match[1] and not match[1].startswith(" "):
+            no_space.append(line)
+    for lines, problem in (
+        (unknown, "neither a field nor a comment"),
+        (no_space, "without a space after the colon"),
+    ):
+        if lines:
+            report.add(
+                "WARN",
+                f"{len(lines)} line(s) {problem} (section 4), first: {clean(lines[0])!r}",
+            )
+
+
+def check_languages(report: Report, values: list[str]) -> None:
+    if len(values) > 1:
+        report.add(
+            "ERROR", "Preferred-Languages appears more than once (section 2.5.8)"
+        )
+    for value in values:
+        tags = [tag.strip() for tag in value.split(",")]
+        if not any(tags):
+            report.add("ERROR", "Preferred-Languages lists no value (section 2.5.8)")
+            continue
+        wrong = [tag for tag in tags if not LANGUAGE_TAG.fullmatch(tag)]
+        if wrong:
+            report.add(
+                "WARN",
+                f"Preferred-Languages: {wrong[0]!r} is no language tag (section 2.5.8)",
+            )
 
 
 def check_uris(report: Report, fields: dict[str, list[str]]) -> None:
@@ -503,7 +587,7 @@ def verify_signature(
         return "ERROR" if trusted else level
 
     gpg = shutil.which("gpg")
-    clear_signed = "-----BEGIN PGP SIGNED MESSAGE-----" in response.body
+    clear_signed = armor_in(response.body, SIGNED_HEADER)
     detached = None if clear_signed else fetch(response.final_url + ".asc")
     if detached is not None and (
         detached.status != 200 or "BEGIN PGP SIGNATURE" not in detached.body

@@ -186,6 +186,194 @@ class FieldTest(unittest.TestCase):
         self.assertEqual(levels(body_findings(body), "Policy"), ["WARN"])
 
 
+class GrammarTest(unittest.TestCase):
+    """The cases of issue 234, each as a change to a file without findings."""
+
+    def test_leap_second_passes(self) -> None:
+        for value in (
+            "2027-06-30T23:59:60Z",
+            "2027-06-30t23:59:60.5z",
+            "2027-07-01T01:59:60+02:00",
+            "2027-02-28T23:59:60Z",
+        ):
+            with self.subTest(value=value):
+                body = VALID.replace("2027-06-30T23:59:59Z", value)
+                self.assertEqual(body_findings(body), [])
+
+    def test_second_60_at_another_time_is_error(self) -> None:
+        for value in (
+            "2027-06-30T22:59:60Z",
+            "2027-07-01T00:59:60Z",
+            "2027-07-01T00:00:60Z",
+            "2027-06-29T23:59:60Z",
+            "2027-06-30T23:59:60+02:00",
+            "2027-06-30T23:59:61Z",
+            "9999-12-31T23:59:60Z",
+        ):
+            with self.subTest(value=value):
+                body = VALID.replace("2027-06-30T23:59:59Z", value)
+                self.assertEqual(levels(body_findings(body), "RFC 3339"), ["ERROR"])
+
+    def test_leap_second_in_the_past_is_error(self) -> None:
+        body = VALID.replace("2027-06-30T23:59:59Z", "2016-12-31T23:59:60Z")
+        self.assertEqual(levels(body_findings(body), "past"), ["ERROR"])
+
+    def test_armor_text_in_a_comment_is_text(self) -> None:
+        for armor in ("PUBLIC KEY BLOCK", "SIGNED MESSAGE", "SIGNATURE"):
+            with self.subTest(armor=armor):
+                body = f"# -----BEGIN PGP {armor}-----\n{VALID}"
+                self.assertEqual(body_findings(body), [])
+                self.assertEqual(CHECK.signed_text(body), (body, ""))
+
+    def test_armor_text_in_a_comment_does_not_make_the_file_signed(self) -> None:
+        body = f"# -----BEGIN PGP SIGNED MESSAGE-----\n{VALID}"
+        report = CHECK.Report("https://example.org")
+        response = CHECK.Response(URL, 200, "text/plain", URL, body)
+        missing = CHECK.Response(f"{URL}.asc", 404, "", f"{URL}.asc", "")
+        with unittest.mock.patch.object(CHECK, "fetch", return_value=missing):
+            CHECK.verify_signature(report, response, CHECK.parse_fields(body))
+        self.assertEqual(levels(report.findings, "no signature"), ["INFO"])
+
+    def test_armor_text_outside_a_comment_is_still_error(self) -> None:
+        for line in (
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+            " # -----BEGIN PGP SIGNED MESSAGE-----",
+        ):
+            with self.subTest(line=line):
+                findings = body_findings(f"{line}\n{VALID}")
+                self.assertEqual(levels(findings, "section 2.3"), ["ERROR"])
+
+    def test_line_that_is_neither_field_nor_comment_is_warning(self) -> None:
+        for line in ("Hello researcher", " Hiring: https://example.org/jobs", "É: x"):
+            with self.subTest(line=line):
+                findings = body_findings(f"{VALID}{line}\nmore text\n")
+                self.assertEqual([level for level, _ in findings], ["WARN"])
+                self.assertIn("2 line(s) neither", findings[0][1])
+
+    def test_line_in_a_signed_text_is_checked(self) -> None:
+        body = (
+            f"{CHECK.SIGNED_HEADER}\nHash: SHA256\n\nHello\n{VALID}"
+            f"{CHECK.SIGNATURE_HEADER}\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        )
+        findings = body_findings(body)
+        self.assertEqual([level for level, _ in findings], ["WARN"])
+        self.assertIn("'Hello'", findings[0][1])
+
+    def test_field_without_space_after_the_colon_is_warning(self) -> None:
+        for space in ("", "\t"):
+            with self.subTest(space=space):
+                body = VALID.replace("Policy: ", f"Policy:{space}")
+                findings = body_findings(body)
+                self.assertEqual([level for level, _ in findings], ["WARN"])
+                self.assertIn("without a space", findings[0][1])
+
+    def test_last_line_without_line_end_is_warning(self) -> None:
+        self.assertEqual(
+            levels(body_findings(VALID.rstrip("\n")), "section 2.2"), ["WARN"]
+        )
+
+    def test_allowed_lines_have_no_finding(self) -> None:
+        for body in (
+            VALID.replace("\n", "\r\n"),
+            VALID.replace("\n", "\r\n") + "\r\n",
+            VALID.replace("\n", " \t\n"),
+            f"\n \n{VALID}#\n# é\u2028x\n#no space\nX-Extension: any text: here\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(body_findings(body), [])
+
+    def test_stray_carriage_return_is_warning(self) -> None:
+        policy = "Policy: https://example.org/policy"
+        for line in (
+            f"{policy}\r\r",
+            f"{policy}\r \r",
+            "# a\rb",
+            f"X-Note: a\rb\n{policy}",
+        ):
+            for sign in (False, True):
+                with self.subTest(line=line, sign=sign):
+                    body = VALID.replace(policy, line)
+                    if sign:
+                        body = (
+                            f"{CHECK.SIGNED_HEADER}\nHash: SHA256\n\n{body}"
+                            f"{CHECK.SIGNATURE_HEADER}\n\niQEz\n"
+                            "-----END PGP SIGNATURE-----\n"
+                        )
+                    if line.startswith("#"):
+                        body = body.replace(line, f"{line}\n{policy}")
+                    findings = body_findings(body)
+                    self.assertEqual([level for level, _ in findings], ["WARN"])
+                    self.assertIn("carriage return", findings[0][1])
+
+    def test_signed_file_with_crlf_has_no_finding(self) -> None:
+        body = (
+            f"{CHECK.SIGNED_HEADER}\nHash: SHA256\n\n{VALID}"
+            f"{CHECK.SIGNATURE_HEADER}\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        )
+        self.assertEqual(body_findings(body.replace("\n", "\r\n")), [])
+
+    def test_only_a_line_feed_ends_a_line(self) -> None:
+        # One comment line, whatever str.splitlines() makes of it.
+        hidden = "# x\u2028" + VALID.rstrip("\n").replace("\n", "\u2028") + "\n"
+        findings = body_findings(hidden)
+        self.assertEqual(levels(findings, "Contact missing"), ["ERROR"])
+        self.assertEqual(levels(findings, "neither"), [])
+        for text in ("e\u2028x", "e\u2028-----BEGIN PGP SIGNED MESSAGE-----"):
+            with self.subTest(text=text):
+                self.assertEqual(body_findings(f"# {text}\n{VALID}"), [])
+        signed = (
+            f"{CHECK.SIGNED_HEADER}\nHash: SHA256\n\n# e\u2028x\n{VALID}"
+            f"{CHECK.SIGNATURE_HEADER}\n\niQEz\n-----END PGP SIGNATURE-----\n"
+        )
+        self.assertEqual(body_findings(signed), [])
+
+    def test_empty_body_has_no_line_without_an_end(self) -> None:
+        self.assertEqual(levels(body_findings(""), "section 2.2"), [])
+
+    def test_preferred_languages_twice_is_error(self) -> None:
+        body = f"{VALID}Preferred-Languages: en\nPreferred-Languages: de\n"
+        self.assertEqual(levels(body_findings(body), "more than once"), ["ERROR"])
+
+    def test_language_tags_pass(self) -> None:
+        for value in (
+            "en",
+            "en, es , fr",
+            "EN,de-CH",
+            "zh-Hant-TW, sr-Latn",
+            "es-419, de-1996, sl-rozaj-biske",
+            "zh-cmn-Hans-CN, en-a-bbb-x-a, x-whatever",
+            "i-klingon, i-tsu, sgn-BE-FR, en-GB-oed, zh-min-nan, art-lojban, qwertz",
+        ):
+            with self.subTest(value=value):
+                body = f"{VALID}Preferred-Languages: {value}\n"
+                self.assertEqual(body_findings(body), [])
+
+    def test_value_that_is_no_language_tag_is_warning(self) -> None:
+        for value in (
+            "en_US",
+            "en de",
+            "en,,de",
+            "en;de",
+            "e",
+            "en-",
+            "de-",
+            "en.",
+            "\u017fv",
+            "zh-aaa-bbb-ccc-ddd",
+        ):
+            with self.subTest(value=value):
+                body = f"{VALID}Preferred-Languages: {value}\n"
+                self.assertEqual(
+                    levels(body_findings(body), "no language tag"), ["WARN"]
+                )
+
+    def test_preferred_languages_without_a_value_is_error(self) -> None:
+        for value in ("", " ", " ,"):
+            with self.subTest(value=value):
+                body = f"{VALID}Preferred-Languages:{value}\n"
+                self.assertEqual(levels(body_findings(body), "no value"), ["ERROR"])
+
+
 class ResponseTest(unittest.TestCase):
     def check(self, **kwargs) -> list[tuple[str, str]]:
         values = {
