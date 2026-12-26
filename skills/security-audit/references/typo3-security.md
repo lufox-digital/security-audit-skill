@@ -315,6 +315,69 @@ final class FileUploadService
 // or a misconfigured web server handling .js as a script).
 ```
 
+### An image that leaves the installation keeps its metadata
+
+An extension that sends an image to another system (a model provider, a
+translation service, a feed) sends what the camera wrote into the file too:
+the GPS position, the time, the device and a preview. A call of the image
+processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
+
+- `$file->process(ProcessedFile::CONTEXT_IMAGECROPSCALEMASK, …)` returns the
+  **original** when neither the size nor the format changes, and also when no
+  image processor is installed. `$processedFile->usesOriginalFile()` is true
+  then, and `getContents()` is the unchanged upload.
+- A value in `additionalParameters`, for example `-strip`, makes TYPO3 create
+  a new file. `-strip` is not enough: GraphicsMagick keeps the text parts of
+  a PNG, and a PNG that ImageMagick made from a photo holds the GPS position
+  there.
+
+So check the bytes that leave, behind the processing and whoever produced
+them. Keep the parts that draw the image instead of removing the kinds of
+metadata you know. A JPEG needs its frame, its tables and its scans, and the
+first 14 bytes of the `APP14` segment of Adobe (length field included), which
+say how the colours are stored: without them a CMYK photo changes its colours.
+A PNG needs `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND`:
+
+```php
+// Copies the parts that draw the image. Null: this is no complete PNG, so do not send it.
+function pngWithoutMetadata(string $png): ?string
+{
+    if (!str_starts_with($png, "\x89PNG\r\n\x1a\n")) {
+        return null;
+    }
+    $copy = substr($png, 0, 8);
+    $hasPixels = false;
+    for ($at = 8; $at + 12 <= strlen($png); $at += 12 + $length) {
+        $length = unpack('N', $png, $at)[1];
+        $type = substr($png, $at + 4, 4);
+        if ($at + 12 + $length > strlen($png) || ($at === 8) !== ($type === 'IHDR')) {
+            return null;
+        }
+        if (in_array($type, ['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'], true)) {
+            $copy .= substr($png, $at, 12 + $length);
+        }
+        $hasPixels = $hasPixels || $type === 'IDAT';
+        if ($type === 'IEND') {
+            return $hasPixels ? $copy : null; // whatever stands behind the end is left out
+        }
+    }
+
+    return null;
+}
+```
+
+What to check in a review:
+
+- [ ] The test sends a photo that **holds** a GPS position and reads the bytes
+      that arrive at the other side. A generated test image has no metadata, so
+      it passes with every implementation.
+- [ ] One case has a file that already has the right size and format, and one
+      case runs without an image processor.
+- [ ] The direction of a photo is metadata too. Turn the photo before you remove
+      the metadata, or it lies on its side.
+- [ ] The code refuses a file that it cannot take apart. It does not send the
+      original instead.
+
 ## IgnoreValidation Annotation Risks
 
 ```php
