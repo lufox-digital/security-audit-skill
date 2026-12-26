@@ -84,7 +84,7 @@ Requires [netresearch/composer-agent-skill-plugin](https://github.com/lufox-digi
 ```bash
 npm install --save-dev \
   @netresearch/agent-skill-coordinator \
-  github:netresearch/security-audit-skill
+  github:lufox-digital/security-audit-skill
 ```
 
 Requires [@netresearch/agent-skill-coordinator](https://github.com/lufox-digital/node-agent-skill-coordinator), which discovers the skill in `node_modules` and registers it in `AGENTS.md` via a `postinstall` hook. For pnpm, also allowlist the coordinator's postinstall:
