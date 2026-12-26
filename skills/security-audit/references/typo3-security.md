@@ -336,6 +336,10 @@ processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
   a new file, unless the processor is off or fails. `-strip` is not enough:
   GraphicsMagick keeps the text parts of a PNG, and a PNG that ImageMagick made
   from a photo holds the GPS position there.
+- The new file stays in the public folder for processed files
+  (`fileadmin/_processed_/`), with a row in `sys_file_processedfile`. A web server
+  rule that blocks the folder of the original does not cover it. A copy that only
+  leaves the installation belongs in `var/transient` and is deleted after reading.
 
 So check the bytes that leave, behind the processing and whoever produced
 them. Keep the parts that draw the image instead of removing the kinds of
@@ -364,7 +368,7 @@ function pngWithoutMetadata(string $png): ?string
         if (in_array($type, ['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'], true)) {
             $copy .= substr($png, $at, 12 + $length);
         }
-        $hasPixels = $hasPixels || $type === 'IDAT';
+        $hasPixels = $hasPixels || ($type === 'IDAT' && $length > 0);
         if ($type === 'IEND') {
             return $hasPixels ? $copy : null; // whatever stands behind the end is left out
         }
@@ -373,6 +377,10 @@ function pngWithoutMetadata(string $png): ?string
     return null;
 }
 ```
+
+The colour profile goes too, because it can hold descriptions of its own. A photo
+with another profile than sRGB then looks slightly different. Convert it to sRGB
+first when the colours matter.
 
 A JPEG needs the same, with other parts:
 
