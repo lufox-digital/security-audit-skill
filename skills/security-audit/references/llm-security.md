@@ -184,6 +184,7 @@ grep -rnE "eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}" SKILL.md AGENTS.md CLAUDE.
 - [ ] Conversation logs and tool outputs are reviewed for accidental secret exposure
 - [ ] Environment variable references (`$VAR`) are used instead of literal secret values
 - [ ] Skills that produce output include redaction instructions for sensitive patterns
+- [ ] An image that goes to a model provider leaves without its metadata (GPS position, time, device); for TYPO3 see `typo3-security.md`, "An image that leaves the installation keeps its metadata"
 
 ---
 
