@@ -346,7 +346,9 @@ processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
   file after reading, in a `finally` block. Set `addFrameSelection` to true there:
   with `GFX/processor_allowFrameSelection` switched off, ImageMagick writes a file
   for each frame of an animation, with names of its own. Refuse a path with `*`,
-  `?`, `[ ]` or `{ }`: the program can read it as a pattern and take a neighbour.
+  `?`, `[ ]`, `{ }` or `%`: the program can read it as a pattern and take a
+  neighbour, for example `photo1.jpg` for `photo?.jpg` and `photo0.jpg` for
+  `photo%d.jpg`.
 
 So check the bytes that leave, behind the processing and whoever produced
 them. Keep the parts that draw the image instead of removing the kinds of
