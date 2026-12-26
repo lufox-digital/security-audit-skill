@@ -338,8 +338,12 @@ processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
   from a photo holds the GPS position there.
 - The new file stays in the public folder for processed files
   (`fileadmin/_processed_/`), with a row in `sys_file_processedfile`. A web server
-  rule that blocks the folder of the original does not cover it. A copy that only
-  leaves the installation belongs in `var/transient` and is deleted after reading.
+  rule that blocks the folder of the original does not cover it. `process()` can
+  write nowhere else, and `GraphicalFunctions::resize()` writes to the public
+  `typo3temp/assets/images/`. For a copy that only leaves the installation, let a
+  subclass of `GraphicalFunctions` override `imageMagickExec()` and write to a
+  file from `GeneralUtility::tempnam()`, which lies in `var/transient`. Delete that
+  file after reading, in a `finally` block.
 
 So check the bytes that leave, behind the processing and whoever produced
 them. Keep the parts that draw the image instead of removing the kinds of
@@ -379,8 +383,9 @@ function pngWithoutMetadata(string $png): ?string
 ```
 
 The colour profile goes too, because it can hold descriptions of its own. A photo
-with another profile than sRGB then looks slightly different. Convert it to sRGB
-first when the colours matter.
+with another profile than sRGB then looks slightly different. When the colours
+matter, convert it to sRGB before the TYPO3 processing: with the default settings
+the processing removes the profile without converting.
 
 A JPEG needs the same, with other parts:
 
