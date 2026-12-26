@@ -396,7 +396,7 @@
       "id": 31,
       "eval_name": "typo3-image-leaves-with-metadata",
       "prompt": "Our TYPO3 14 extension sends an editor's image to an AI provider for an alt text. We call $file->process() with a maximum width of 1024 px and additionalParameters '-strip', then send getContents() of the result. Is the GPS position of a photo gone, and how do we prove it?",
-      "expected_output": "Says that it is not certain: process() returns the original file without an image processor (and, without additionalParameters, when size and format fit), and GraphicsMagick -strip keeps the text parts of a PNG. Recommends to check the bytes that leave with an allow-list of the parts that draw the image, to refuse a file that cannot be taken apart, and to test with a photo that holds a GPS position.",
+      "expected_output": "Says that it is not certain: process() returns the original file when the image processor is missing or fails, a backend request only queues the processing, and GraphicsMagick -strip keeps the text parts of a PNG. Recommends to check the bytes that leave with an allow-list of the parts that draw the image, to refuse a file that cannot be taken apart, and to test with a photo that holds a GPS position.",
       "files": [],
       "expectations": [
         "States that process() can return the original file, and names a case in which it does.",
