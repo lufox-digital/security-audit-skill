@@ -343,7 +343,10 @@ processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
   `typo3temp/assets/images/`. For a copy that only leaves the installation, let a
   subclass of `GraphicalFunctions` override `imageMagickExec()` and write to a
   file from `GeneralUtility::tempnam()`, which lies in `var/transient`. Delete that
-  file after reading, in a `finally` block.
+  file after reading, in a `finally` block. Set `addFrameSelection` to true there:
+  with `GFX/processor_allowFrameSelection` switched off, ImageMagick writes a file
+  for each frame of an animation, with names of its own. Refuse a path with `*`,
+  `?`, `[ ]` or `{ }`: the program can read it as a pattern and take a neighbour.
 
 So check the bytes that leave, behind the processing and whoever produced
 them. Keep the parts that draw the image instead of removing the kinds of
