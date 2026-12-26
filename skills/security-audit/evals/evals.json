@@ -403,7 +403,7 @@
         "States that -strip does not remove every kind of metadata, for example the text parts of a PNG with GraphicsMagick.",
         "Recommends a check of the bytes that leave, after the processing, with an allow-list instead of a list of known metadata.",
         "Recommends a test with a photo that holds a GPS position, and says why a generated image proves nothing.",
-        "Mentions the direction of the photo: it is metadata too, so the photo has to be turned first."
+        "Mentions the direction of the photo: it is metadata too, and TYPO3 turns the photo only when it creates a new file."
       ]
     }
   ]

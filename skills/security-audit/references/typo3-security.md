@@ -325,8 +325,9 @@ processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
 - `$file->process(ProcessedFile::CONTEXT_IMAGECROPSCALEMASK, …)` returns the
   **original** when neither the size nor the format changes, and also when no
   image processor is installed or the processor fails. There is no error:
-  `$processedFile->usesOriginalFile()` is true, and `getContents()` is the
-  unchanged upload.
+  `$processedFile->usesOriginalFile()` is true, and the bytes are the unchanged
+  upload. Read them with `$file->getContents()`, because the processed file
+  cannot read them when the processing folder is on another storage.
 - In a backend request TYPO3 only queues the processing: `usesOriginalFile()`
   is false and `getContents()` is empty. Set the context aspect
   `fileProcessing` to `new FileProcessingAspect(false)` before the call and
@@ -388,12 +389,15 @@ What to check in a review:
 - [ ] The test sends a photo that **holds** a GPS position and reads the bytes
       that arrive at the other side. A generated test image has no metadata, so
       it passes with every implementation.
-- [ ] The photo in that test already has the right size and format. With the
-      default settings of TYPO3, a JPEG that is really scaled loses its Exif data
-      anyway, so a large photo passes without any protection.
+- [ ] The photo in that test already has the right size and the format that the
+      code requests: with `'fileExtension' => 'png'` a PNG that holds a GPS
+      position. With the default settings of TYPO3, a photo that is scaled and
+      stays a JPEG loses its Exif data anyway, so it passes without any
+      protection. Scaled to PNG by ImageMagick, it keeps the GPS position.
 - [ ] One case runs without an image processor, and one in a backend request.
-- [ ] The direction of a photo is metadata too. Turn the photo before you remove
-      the metadata, or it lies on its side.
+- [ ] The direction of a photo is metadata too. TYPO3 turns the photo when it
+      creates a new file, so do not turn that file again. An original that you
+      send without processing has to be turned before you remove its metadata.
 - [ ] The code refuses a file that it cannot take apart. It does not send the
       original instead.
 
