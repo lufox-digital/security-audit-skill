@@ -315,6 +315,110 @@ final class FileUploadService
 // or a misconfigured web server handling .js as a script).
 ```
 
+### An image that leaves the installation keeps its metadata
+
+An extension that sends an image to another system (a model provider, a
+translation service, a feed) sends what the camera wrote into the file too:
+the GPS position, the time, the device and a preview. A call of the image
+processing does not remove that by itself. Read in TYPO3 13.4.42 and 14.3.9:
+
+- `$file->process(ProcessedFile::CONTEXT_IMAGECROPSCALEMASK, …)` returns the
+  **original** when neither the size nor the format changes, and also when no
+  image processor is installed or the processor fails. There is no error:
+  `$processedFile->usesOriginalFile()` is true, and the bytes are the unchanged
+  upload. Read them with `$file->getContents()`, because the processed file
+  cannot read them when the processing folder is on another storage.
+- In a backend request TYPO3 only queues the processing: `usesOriginalFile()`
+  is false and `getContents()` is empty. Set the context aspect
+  `fileProcessing` to `new FileProcessingAspect(false)` before the call and
+  restore it afterwards.
+- A value in `additionalParameters`, for example `-strip`, makes TYPO3 create
+  a new file, unless the processor is off or fails. `-strip` is not enough:
+  GraphicsMagick keeps the text parts of a PNG, and a PNG that ImageMagick made
+  from a photo holds the GPS position there.
+- The new file stays in the public folder for processed files
+  (`fileadmin/_processed_/`), with a row in `sys_file_processedfile`. A web server
+  rule that blocks the folder of the original does not cover it. `process()` can
+  write nowhere else, and `GraphicalFunctions::resize()` writes to the public
+  `typo3temp/assets/images/`. For a copy that only leaves the installation, let a
+  subclass of `GraphicalFunctions` override `imageMagickExec()` and write to a
+  file from `GeneralUtility::tempnam()`, which lies in `var/transient`. Delete that
+  file after reading, in a `finally` block. Set `addFrameSelection` to true there:
+  with `GFX/processor_allowFrameSelection` switched off, ImageMagick writes a file
+  for each frame of an animation, with names of its own. Refuse a path with `*`,
+  `?`, `[ ]`, `{ }` or `%`: the program can read it as a pattern and take a
+  neighbour, for example `photo1.jpg` for `photo?.jpg` and `photo0.jpg` for
+  `photo%d.jpg`.
+
+So check the bytes that leave, behind the processing and whoever produced
+them. Keep the parts that draw the image instead of removing the kinds of
+metadata you know. A PNG needs `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND`:
+
+```php
+// For PNG only: request it with 'fileExtension' => 'png' in the processing.
+// Copies the parts that draw the image. Null: this is no complete PNG, so do not send it.
+function pngWithoutMetadata(string $png): ?string
+{
+    if (!str_starts_with($png, "\x89PNG\r\n\x1a\n")) {
+        return null;
+    }
+    $fixedLength = ['IHDR' => 13, 'IEND' => 0]; // more bytes in them draw nothing
+    $copy = substr($png, 0, 8);
+    $hasPixels = false;
+    for ($at = 8; $at + 12 <= strlen($png); $at += 12 + $length) {
+        $length = unpack('N', $png, $at)[1];
+        $type = substr($png, $at + 4, 4);
+        if ($at + 12 + $length > strlen($png)
+            || ($at === 8) !== ($type === 'IHDR')
+            || $length !== ($fixedLength[$type] ?? $length)
+        ) {
+            return null;
+        }
+        if (in_array($type, ['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'], true)) {
+            $copy .= substr($png, $at, 12 + $length);
+        }
+        $hasPixels = $hasPixels || ($type === 'IDAT' && $length > 0);
+        if ($type === 'IEND') {
+            return $hasPixels ? $copy : null; // whatever stands behind the end is left out
+        }
+    }
+
+    return null;
+}
+```
+
+The colour profile goes too, because it can hold descriptions of its own. A photo
+with another profile than sRGB then looks slightly different. When the colours
+matter, convert it to sRGB before the TYPO3 processing: with the default settings
+the processing removes the profile without converting.
+
+A JPEG needs the same, with other parts:
+
+- its frame (`SOF`), its tables (`DQT`, `DHT`, `DAC`), the restart interval
+  (`DRI`) and its scans. Without `DRI` the picture is broken.
+- the first 14 bytes of the `APP14` segment of Adobe (length field included).
+  They say how the colours are stored, and without them a CMYK photo changes
+  its colours.
+- nothing behind the first `EOI` after the scans. A second image with its own
+  metadata can stand there.
+
+What to check in a review:
+
+- [ ] The test sends a photo that **holds** a GPS position and reads the bytes
+      that arrive at the other side. A generated test image has no metadata, so
+      it passes with every implementation.
+- [ ] The photo in that test already has the right size and the format that the
+      code requests: with `'fileExtension' => 'png'` a PNG that holds a GPS
+      position. With the default settings of TYPO3, a photo that is scaled and
+      stays a JPEG loses its Exif data anyway, so it passes without any
+      protection. Scaled to PNG by ImageMagick, it keeps the GPS position.
+- [ ] One case runs without an image processor, and one in a backend request.
+- [ ] The direction of a photo is metadata too. TYPO3 turns the photo when it
+      creates a new file, so do not turn that file again. An original that you
+      send without processing has to be turned before you remove its metadata.
+- [ ] The code refuses a file that it cannot take apart. It does not send the
+      original instead.
+
 ## IgnoreValidation Annotation Risks
 
 ```php
