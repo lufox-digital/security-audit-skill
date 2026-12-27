@@ -163,6 +163,48 @@ for dev versions of packages that should be stable:
 composer show --locked | grep -- '-dev'
 ```
 
+**An advisory blocks the solver, not the lock file.** Seen with Composer
+2.11.4, where every version of a transitive package that the constraints allow
+was affected. The path to a new release of the direct dependency depends on the
+command:
+
+| Command | Result |
+|---|---|
+| `composer install` from the lock file | works |
+| `composer update vendor/direct` | works if the new release accepts the locked versions of its other dependencies; the affected package stays locked |
+| `composer update vendor/direct --with-dependencies`, `-W` or a full `composer update` | fails, the affected versions "were not loaded" |
+| new installation without a lock file | fails |
+
+So release notes for such a case name the exact command without a dependency
+option. If the release needs a newer version of another, unaffected package,
+name that package in the command too:
+`composer update vendor/direct vendor/other`. Otherwise Composer can print
+`Nothing to modify in lock file` and exit 0 without the update, so check that
+the lock file holds the new version. Composer 2.8 does not block and only
+reports the advisory.
+
+**Before you build your own mitigation for a dependency, look at the fixed
+version.** A direct dependency can hold the affected package back, and a check
+in your own code then looks like the way out. Answer three questions first:
+
+1. Does the fixed version of the affected package do the same check? Your
+   constraints exclude it, so install it alone in a scratch project and write a
+   small script there that passes the triggering input directly to the
+   affected package, without your own code. If it does the check, yours is
+   redundant on the day the constraint moves. Skip this question while no
+   fixed version is released.
+2. Will your release reach anybody before that day? A required advisory check
+   that is red for your package stops your release too.
+3. Does the advisory name a change of the environment, such as a PHP extension?
+   Measure it. It helps users now, without a release.
+
+Build the mitigation only if it serves a time that nothing else covers. When
+it needs a second parser for the input of the dependency, expect the two to
+disagree, and have the difference reviewed before you rely on it. A
+constructor of the dependency can do the work before your first check, so read
+the dependency's code, starting with the constructor or method that your code
+calls first.
+
 **A global plugin in the CI image is loaded for every project.** What it does
 depends on the plugin, not on the project's own config. Seen:
 `netresearch/composer-audit-responsibility` activates for framework package
