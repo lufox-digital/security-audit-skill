@@ -191,10 +191,13 @@ in your own code then looks like the way out. Answer three questions first:
    constraints exclude it, so install it alone in a scratch project and write a
    small script there that passes the triggering input directly to the
    affected package, without your own code. If it does the check, yours is
-   redundant on the day the constraint moves. Skip this question while no
+   redundant as soon as your release requires a fixed version. A constraint
+   that only also allows the fixed version is not enough: an update of the
+   direct dependency alone keeps the locked, affected one. Skip this question while no
    fixed version is released.
-2. Will your release reach anybody before that day? A required advisory check
-   that is red for your package stops your release too.
+2. Will a release with your mitigation reach anybody before the release that
+   requires a fixed version? A required advisory check that is red for your
+   package stops your release too.
 3. Does the advisory name a change of the environment, such as a PHP extension?
    Measure it. It helps users now, without a release.
 
