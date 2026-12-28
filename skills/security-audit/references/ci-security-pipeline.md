@@ -120,11 +120,15 @@ read the commits between your version and the newest one:
 ```bash
 gh api --paginate repos/Masterminds/html5-php/security-advisories \
   --jq '.[] | "\(.ghsa_id) \(.published_at) \(.vulnerabilities[0].vulnerable_version_range) \(.summary)"'
-gh api repos/Masterminds/html5-php/compare/2.14.0...2.15.1 \
+gh api repos/Masterminds/html5-php/compare/2.14.0...2.15.1 --jq .status
+gh api --paginate repos/Masterminds/html5-php/compare/2.14.0...2.15.1 \
   --jq '.commits[] | "== \(.sha[0:8]) \(.commit.committer.date)\n\(.commit.message)"'
 ```
 
-Read the commits for security fixes. The merge of a private report can have the subject
+The status has to be `ahead`. With `diverged`, the two tags are on different branches:
+then check each fix in the code of the newer release instead.
+
+Read the commits for security fixes, and for a later commit that reverts one. The merge of a private report can have the subject
 `Merge commit from fork`, and its body then names the fix. Each fix in this list is
 missing from the tag that you have installed, so take the newest release. An advisory
 without a commit in the list is either fixed in your tag or not fixed at all: read the
