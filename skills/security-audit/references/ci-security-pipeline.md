@@ -119,7 +119,7 @@ read the commits between your version and the newest one:
 
 ```bash
 gh api --paginate repos/Masterminds/html5-php/security-advisories \
-  --jq '.[] | "\(.ghsa_id) \(.published_at) \(.vulnerabilities[0].vulnerable_version_range) \(.summary)"'
+  --jq '.[] | "\(.ghsa_id) \(.published_at) \([.vulnerabilities[]? | "\(.package.name) \(.vulnerable_version_range)"] | join(", ")) \(.summary)"'
 gh api repos/Masterminds/html5-php/compare/2.14.0...2.15.1 --jq .status
 gh api --paginate repos/Masterminds/html5-php/compare/2.14.0...2.15.1 \
   --jq '.commits[] | "== \(.sha[0:8]) \(.commit.committer.date)\n\(.commit.message)"'
