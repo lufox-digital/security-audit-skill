@@ -101,6 +101,40 @@ update` time, not looked up live at audit time. Two consequences:
   against the **new** lock before pushing, or CI trades one red audit for
   another.
 
+#### A silent audit does not prove that the fix is installed
+
+`composer audit` compares the installed version with the range in the advisory.
+The range of a fresh advisory often ends at the release that was current when the
+report was written, while the fix is in a later release. A version between the two
+is affected, and the audit says nothing about it. Seen on 2026-12-28:
+
+- egulias/email-validator: GHSA-gqww-hx7q-rvqm names versions up to 4.0.5. The fix
+  is in 4.0.7, and 4.0.6 does not contain it.
+- masterminds/html5: the advisories of that day name versions up to 2.12.0 or
+  2.13.0. The fixes are spread over 2.13.1, 2.14.0, 2.15.0 and 2.15.1, all released
+  on that day. GHSA-p6mp-phfc-4fr2 names no package, so the audit never reports it.
+
+Take the needed version from the fix, not from the range. List the advisories, then
+read the commits between your version and the newest one:
+
+```bash
+gh api --paginate repos/Masterminds/html5-php/security-advisories \
+  --jq '.[] | "\(.ghsa_id) \(.published_at) \(.vulnerabilities[0].vulnerable_version_range) \(.summary)"'
+gh api repos/Masterminds/html5-php/compare/2.14.0...2.15.1 \
+  --jq '.commits[] | "== \(.sha[0:8]) \(.commit.committer.date)\n\(.commit.message)"'
+```
+
+Read the commits for security fixes. The merge of a private report can have the subject
+`Merge commit from fork`, and its body then names the fix. Each fix in this list is
+missing from the tag that you have installed, so take the newest release. An advisory
+without a commit in the list is either fixed in your tag or not fixed at all: read the
+commits before your tag to tell the two apart. The publication time alone decides
+nothing: an advisory can appear minutes after the release that fixes it.
+
+Repeat this check right before each rollout, because more advisories can follow on
+the same day. In a ticket, write "the newest release, at least X (as of date and
+time)", never a bare version.
+
 #### Composer: accepting an advisory on purpose
 
 **Check the range before accepting.** `composer audit` reads the advisories
