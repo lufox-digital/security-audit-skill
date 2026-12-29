@@ -460,6 +460,19 @@
         "Warns that this form gives up the protection of the ID binding: whoever may create a user with that name gets the rights",
         "Does not report the conditioned Principal \"*\" as a public bucket"
       ]
+    },
+    {
+      "id": 34,
+      "eval_name": "allow-list-bound-to-login-name",
+      "prompt": "Our internal tool signs users in with OpenID Connect. After the sign-in we check in_array($claims['preferred_username'], ['alice.example', 'bob.example'], true). Is this list safe?",
+      "expected_output": "Reports that a login name can change and can then belong to another account, so the list has to hold issuer and subject. Shows the fixed lookup and the test cases for it.",
+      "files": [],
+      "assertions": [
+        "Reports the comparison with preferred_username as a finding, because a login name can change and be taken by another account",
+        "Binds the list to iss and sub together",
+        "Names a test in which another id arrives with a listed name and is refused",
+        "Says that a person who leaves the list must also lose a running session or token"
+      ]
     }
   ]
 }
