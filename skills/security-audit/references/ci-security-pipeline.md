@@ -112,6 +112,9 @@ gh api "/advisories?cve_id=CVE-YYYY-NNNN" \
   --jq '.[].vulnerabilities[] | "\(.package.ecosystem) \(.package.name) \(.vulnerable_version_range) fixed: \(.first_patched_version)"'
 ```
 
+Some advisories have no CVE number. Read those by their GHSA number, with
+`gh api /advisories/GHSA-xxxx-xxxx-xxxx` and the filter from `.vulnerabilities[]` on.
+
 No output is no all-clear: an advisory that nobody reviewed, or one without a package, prints
 nothing. For the version to install, read the next section.
 

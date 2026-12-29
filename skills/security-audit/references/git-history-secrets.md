@@ -9,17 +9,30 @@ Auditing a repository **before it goes public** — or before pushing a local/pr
 
 ## Say where a found secret stands
 
-The first sentence of the report names one of two places:
+The first sentence of the report names one of three places:
 
 - **Committed:** the repository, the commit, and whether the repository is public or private.
+- **In a tracked file, not committed:** the file, and whether the change is staged. The next
+  commit would publish it.
 - **Only local:** the file, and that it is not under version control.
 
-Look before you write either word. Search a full clone, not a shallow one, for the whole
-value from a variable that you do not print: `git log --all --oneline -S "$VALUE"`. A hit
-for the prefix alone (`ghp_`) proves nothing, because the rule of a scanner holds it too. A vague
-sentence such as "a token in the
-repository" reads like a public leak, also when the token stands in the local git
-configuration and was never committed.
+Look before you write one of these words. Search the whole value in a clone that has every
+branch and the full history (`git clone --mirror`). The command takes the value from the
+variable `VALUE`. It shows it neither in an argument nor in the output, and it reads merge
+commits too:
+
+```bash
+git log --all -m -p --text --format='commit %H' |
+  awk 'NR == FNR { value = $0; next }
+       /^commit [0-9a-f]+$/ { id = $2 }
+       /^[+-]/ && index($0, value) { print id }' <(printf '%s\n' "$VALUE") - | sort -u
+```
+
+It prints the ids of the commits that added or removed the value. No output means: not in
+the branches of this clone. A hit for the prefix alone (`ghp_`) proves nothing, because the
+rule of a scanner holds it too. A vague sentence such as "a token in the repository" reads
+like a public leak, also when the token stands in the local git configuration and was never
+committed.
 
 ## 1. Scan the full history for secrets
 

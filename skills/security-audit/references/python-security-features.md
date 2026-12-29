@@ -190,7 +190,7 @@ def render_greeting(username: str) -> str:
 # "j2" and escapes nothing. Switch it on for an environment that makes HTML, and mark
 # markup that is meant as such with the filter |safe:
 html_env = Environment(loader=FileSystemLoader("templates"), autoescape=True)
-# Check: render a value that holds "<" and look for "&lt;" in the page.
+# Check: render the value "<probe-7f3>" and look for "&lt;probe-7f3&gt;" in the page.
 
 
 # SECURE: Use Jinja2 SandboxedEnvironment if dynamic templates are required

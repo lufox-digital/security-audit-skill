@@ -328,6 +328,13 @@ wrapped it anew, compare the words and not the lines:
 diff <(tr -s ' \n' '\n\n' < before.md) <(tr -s ' \n' '\n\n' < after.md)
 ```
 
+This holds for prose only. In a code block, a changed line break can change what runs, so
+compare the blocks line by line:
+
+```bash
+diff <(sed -n '/^ *```/,/^ *```/p' before.md) <(sed -n '/^ *```/,/^ *```/p' after.md)
+```
+
 **2. The scan covers git history, so deleting the file does not clear the
 finding.** `gitleaks git` / `betterleaks git` walk every commit. A secret
 committed once stays reported after it is deleted or the file is moved, and the
