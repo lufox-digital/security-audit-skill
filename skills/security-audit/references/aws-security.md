@@ -106,7 +106,7 @@ resource "aws_iam_role" "cross_account" {
 }
 ```
 
-**Detection regex:** `"Principal"\s*:\s*\{\s*"AWS"\s*:\s*"\*"\s*\}|"Principal"\s*:\s*"\*"`
+**Detection regex:** `"Principal"\s*:\s*\{\s*"AWS"\s*:\s*"\*"\s*\}|"Principal"\s*:\s*"\*"` (report the hit unless the `Condition` names the allowed principal, account or organization)
 **Severity:** error
 
 ### iam:PassRole Abuse
@@ -194,6 +194,54 @@ resource "aws_s3_bucket_acl" "private" {
 
 **Detection regex:** `"Principal"\s*:\s*"\*"[^}]*s3:|s3[^}]*"Principal"\s*:\s*"\*"`
 **Severity:** error
+
+Read the `Condition` before you report the hit, the regex does not see it. A statement with `"Principal": "*"` is not public when the `Condition` holds a fixed value for one of the keys that AWS lists for this check, for example `aws:SourceVpc` with one VPC, or a key that names one AWS principal ([S3 Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)). A value with a wildcard is not fixed. Any other key leaves the bucket public: `aws:SecureTransport` only asks for TLS.
+
+### Resource Policy That Loses Its User After a Re-creation
+
+A policy that names an IAM user or role in `Principal` does not store the name. IAM turns the ARN into the unique ID of that user or role when the policy is saved. After somebody deletes the user and creates a new one with the same name, the policy still holds the old ID and no longer matches. The policy then shows an ID such as `AIDA…` or `AROA…` in place of the ARN ([AWS: Principal element](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_principal.html)). This hits bucket policies, KMS key policies and role trust policies, for example when infrastructure code replaces a user.
+
+```json
+// FRAGILE: stops working when the user is deleted and created again
+{
+  "Effect": "Allow",
+  "Principal": {"AWS": "arn:aws:iam::123456789012:user/backup"},
+  "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::my-bucket/*"
+}
+
+// STABLE: AWS does not convert an ARN in a condition key
+{
+  "Effect": "Allow",
+  "Principal": "*",
+  "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::my-bucket/*",
+  "Condition": {
+    "ArnEquals": {"aws:PrincipalArn": "arn:aws:iam::123456789012:user/backup"}
+  }
+}
+```
+
+Weigh two effects before you change a policy to the second form:
+
+- The binding to the ID is a protection: whoever may delete and create users cannot take over the rights of an old name. The second form gives that up.
+- For a **role**, a permissions boundary or a session policy does not limit what the second form grants, unless it holds an explicit deny (same AWS page). For an IAM user in the same account nothing changes here: a grant to the ARN of the user is not limited by the boundary either ([AWS: permissions boundaries](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)).
+
+Roles below `aws-reserved/sso.amazonaws.com/` belong to IAM Identity Center, which creates and manages them. Change the [permission set](https://docs.aws.amazon.com/singlesignon/latest/userguide/permissionsetsconcept.html) and not the role. The name of such a role ends in a suffix that can change, so a policy needs a wildcard there. A wildcard is not a fixed value, so do not combine it with `"Principal": "*"`. Name the account ([AWS: referencing permission sets](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)):
+
+```json
+"Principal": {"AWS": "arn:aws:iam::123456789012:root"},
+"Condition": {
+  "ArnLike": {
+    "aws:PrincipalArn": "arn:aws:iam::123456789012:role/aws-reserved/sso.amazonaws.com/eu-west-2/AWSReservedSSO_DatabaseAdministrator_*"
+  }
+}
+```
+
+The ARN holds no region when the identity source is in `us-east-1`.
+
+**Detection regex:** `"Principal"\s*:\s*\{[^}]*"(AIDA|AROA)[A-Z0-9]{12,}"` (a stored ID without its user or role)
+**Severity:** warning
 
 ### Missing S3 Server-Side Encryption
 
