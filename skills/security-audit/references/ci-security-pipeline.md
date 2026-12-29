@@ -101,6 +101,23 @@ update` time, not looked up live at audit time. Two consequences:
   against the **new** lock before pushing, or CI trades one red audit for
   another.
 
+#### Read the record before you state what an advisory covers
+
+The name of the affected package, the version range and the first fixed version are fields
+of the record. A summary or a headline can name another package. Read them for every
+statement about an advisory:
+
+```bash
+gh api "/advisories?cve_id=CVE-YYYY-NNNN" \
+  --jq '.[].vulnerabilities[] | "\(.package.ecosystem) \(.package.name) \(.vulnerable_version_range) fixed: \(.first_patched_version)"'
+```
+
+No output is no all-clear: an advisory that nobody reviewed, or one without a package, prints
+nothing. For the version to install, read the next section.
+
+When you replace one module with another, look at both. The advisory can be about the
+module that you change to.
+
 #### A silent audit does not prove that the fix is installed
 
 `composer audit` compares the installed version with the range in the advisory.

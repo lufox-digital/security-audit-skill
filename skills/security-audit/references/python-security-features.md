@@ -186,6 +186,13 @@ def render_greeting(username: str) -> str:
     return template.render(username=username)
 
 
+# TRAP: select_autoescape reads only the last extension. For "index.html.j2" it sees
+# "j2" and escapes nothing. Switch it on for an environment that makes HTML, and mark
+# markup that is meant as such with the filter |safe:
+html_env = Environment(loader=FileSystemLoader("templates"), autoescape=True)
+# Check: render a value that holds "<" and look for "&lt;" in the page.
+
+
 # SECURE: Use Jinja2 SandboxedEnvironment if dynamic templates are required
 from jinja2.sandbox import SandboxedEnvironment
 

@@ -7,6 +7,20 @@ Auditing a repository **before it goes public** — or before pushing a local/pr
 
 `scripts/scanners/secrets.sh` and the Gitleaks job in [`ci-security-pipeline.md`](ci-security-pipeline.md) already scan history for *secrets* (the script runs `trufflehog git` when a `.git` directory is present). This reference adds what they don't cover: **AI-context-file** leak detection in history, the **removal/scrub** recipe, and the pre-publication workflow that ties scanning and remediation together.
 
+## Say where a found secret stands
+
+The first sentence of the report names one of two places:
+
+- **Committed:** the repository, the commit, and whether the repository is public or private.
+- **Only local:** the file, and that it is not under version control.
+
+Look before you write either word. Search a full clone, not a shallow one, for the whole
+value from a variable that you do not print: `git log --all --oneline -S "$VALUE"`. A hit
+for the prefix alone (`ghp_`) proves nothing, because the rule of a scanner holds it too. A vague
+sentence such as "a token in the
+repository" reads like a public leak, also when the token stands in the local git
+configuration and was never committed.
+
 ## 1. Scan the full history for secrets
 
 A shallow clone or a `HEAD`-only scan misses secrets introduced and later removed. First make sure the clone has full history, then walk the entire commit graph:

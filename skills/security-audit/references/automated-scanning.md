@@ -320,6 +320,14 @@ repo**: gitleaks auto-discovers `(target)/.gitleaks.toml` (betterleaks also
 `.betterleaks.toml`) and walks up the tree, so a "with vs without" comparison
 run inside a clone silently picks up a config you did not intend to include.
 
+This also holds for a formatter or a linter, because each of them searches for its
+configuration upward from the file. To see whether a formatter dropped content or only
+wrapped it anew, compare the words and not the lines:
+
+```bash
+diff <(tr -s ' \n' '\n\n' < before.md) <(tr -s ' \n' '\n\n' < after.md)
+```
+
 **2. The scan covers git history, so deleting the file does not clear the
 finding.** `gitleaks git` / `betterleaks git` walk every commit. A secret
 committed once stays reported after it is deleted or the file is moved, and the
@@ -407,6 +415,10 @@ raise false positives on code that is already safe:
 
 Practical consequences:
 
+- **Run the same analyzer again after every automatic fix.** A plausible fix can keep the
+  finding or cause another one. Seen: a constant does not clear `S1313`, `require_once` for
+  `S2003` breaks an include that returns a value, and an exported `let` for `S1848` causes
+  `S6861`.
 - For **S8705** on an array-form `subprocess` call, three source-side sanitization
   attempts are now recorded as **not** clearing the finding: inline validation, a
   cross-function validator, and — measured 2026-09-20 on `netresearch/retro-skill#119` —
@@ -617,6 +629,9 @@ Scoping goes wrong quietly:
   the tail of the target without failing.
 - **An expired or missing upload** in the reporting backend, so the *metric* is
   computed from a subset while the run itself was complete.
+
+With Claude Security, the claim stands in the field `coverage.components` of the result. In a
+layout with several worktrees, scan in a clone of its own. Leave the existing worktrees alone.
 
 Before acting on a low count, diff the claim against the target:
 
