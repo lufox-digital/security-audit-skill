@@ -144,7 +144,7 @@ The `provenance` job runs on its own runner and cannot see the build's workspace
           subject-path: dist/*
 ```
 
-Verify with `gh attestation verify <artifact> --repo <owner>/<repo>` rather than `slsa-verifier`. What this does not give you is the isolated builder that Level 3 denotes, so state the level you reach rather than the one the replaced job was named after.
+Verify with `gh attestation verify <artifact> --repo <owner>/<repo>` rather than `slsa-verifier`. When a shared workflow of another repository signs, add `--signer-workflow <owner>/<repo>/.github/workflows/<file>`: without it, `gh` rejects a genuine file, so look up the signer before you report a failed check (see "Who signed a release file" below). What this does not give you is the isolated builder that Level 3 denotes, so state the level you reach rather than the one the replaced job was named after.
 
 **Important: base64-subjects format:**
 
@@ -728,6 +728,39 @@ diff layers1.txt layers2.txt
 
 ## Package Provenance Verification
 
+### Who signed a release file
+
+`gh attestation verify` fails for a changed file, but also for a genuine file when you do not name its signer. So look up which workflow signed the published file. This reads the certificate of the attestation and needs no download:
+
+```bash
+REPO=owner/repo
+TAG=v1.2.3
+FILE=artifact.tar.gz
+DIGEST=$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name == \"$FILE\") | .digest")
+CERTS=$(gh api "repos/$REPO/attestations/${DIGEST:?no such release or file, or GitHub has no digest for it}" \
+  --jq '.attestations[].bundle | select(.) | .verificationMaterial | (.certificate // .x509CertificateChain.certificates[0]).rawBytes') || CERTS=
+if [ -n "$CERTS" ]; then
+  while read -r cert; do
+    base64 -d <<<"$cert" | openssl x509 -inform der -noout -ext subjectAltName
+  done <<<"$CERTS"
+else
+  echo "no certificate found"
+fi
+```
+
+The signer is the part of the `URI:` line between `https://github.com/` and `@`. Compare it with the release workflow of the project at that tag: it must be that workflow itself or the one that its `uses:` line calls.
+
+| Result | Meaning |
+|---|---|
+| The signer is that workflow, and `gh attestation verify <artifact> --repo <owner>/<repo> --signer-workflow <signer>` passes | The file is genuine. If the project does not name the signer, its instruction is incomplete. For a release that ran on a tag push, repeat the check with `--source-ref refs/tags/<tag>`: without it, a genuine file of an older release passes under a newer file name. |
+| The signer is that workflow, and the check still fails | Compare the hash from `sha256sum <artifact>` with `$DIGEST` without its prefix `sha256:`. Different: a finding, you do not hold the published file. Equal: read the row on the former name below. If it does not explain the failure, report the error message of `gh`, not a changed file. |
+| The signer is another workflow | A finding. Do not repeat the check with this signer: it would confirm only what the attestation says about itself. |
+| The signer has a former name of the organisation | The file can be older than a rename, and `gh` rejects it under the new name. Compare the IDs that a rename does not change. The github-release skill has the commands in `references/ci-workflow-templates.md` with the values of Lufox; for another organisation, put in its names, its ID (`gh api orgs/<org> --jq .id`) and the date of its rename. |
+| Only `dotcom.releases.github.com` | The file has no build provenance. This is a finding only when the project promises one for it. |
+| `no certificate found` | No answer yet. After `no such release or file`, check the tag and the file name; if both are right, GitHub has no digest for the file. After `HTTP 404` or without an error line, the file has no attestation, or GitHub did not return it. If the names are right, run `gh attestation verify` on the file, with the workflow from the `uses:` line as `--signer-workflow`. |
+
+The lookup does not check the signature or the file, so it does not replace `gh attestation verify`.
+
 ### Verifying Composer Package Integrity
 
 ```bash
@@ -753,9 +786,10 @@ slsa-verifier verify-image \
   --source-uri github.com/myorg/myapp \
   --source-tag v1.0.0
 
-# Verify GitHub artifact attestation
+# Verify GitHub artifact attestation. --owner in place of --repo would accept a
+# file of any repository of myorg.
 gh attestation verify myapp-v1.0.0.tar.gz \
-  --owner myorg
+  --repo myorg/myapp
 ```
 
 ## Detection Patterns for Supply Chain Audit
