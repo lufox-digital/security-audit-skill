@@ -18,21 +18,29 @@ The first sentence of the report names one of three places:
 
 Look before you write one of these words. Search the whole value in a clone that has every
 branch and the full history (`git clone --mirror`). The command takes the value from the
-variable `VALUE`. It shows it neither in an argument nor in the output, and it reads merge
-commits too:
+variable `VALUE` and never prints it. It reads merge commits too, and it ignores your own
+Git configuration, because a setting such as `textconv` can hide a match:
 
 ```bash
-git log --all -m -p --text --format='commit %H' |
-  awk 'NR == FNR { value = $0; next }
-       /^commit [0-9a-f]+$/ { id = $2 }
-       /^[+-]/ && index($0, value) { print id }' <(printf '%s\n' "$VALUE") - | sort -u
+(
+  set +x; set -o pipefail
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    git log --all -m -p --text --format='commit %H' |
+    LC_ALL=C awk 'NR == FNR { if (FNR > 1 || $0 == "") exit 2; value = $0; next }
+      /^commit [0-9a-f]+$/ { id = $2 }
+      /^[+-]/ && index($0, value) { print id }' <(printf '%s\n' "$VALUE") - | sort -u
+)
+echo "status $?"
 ```
 
-It prints the ids of the commits that added or removed the value. No output means: not in
-the branches of this clone. A hit for the prefix alone (`ghp_`) proves nothing, because the
-rule of a scanner holds it too. A vague sentence such as "a token in the repository" reads
-like a public leak, also when the token stands in the local git configuration and was never
-committed.
+It prints the ids of the commits that added or removed the value in a file. Only status 0
+without an id means: not in a file on the branches of this clone. Any other status proves
+nothing. For a secret of several lines, such as a private key, search for one line from its
+middle.
+
+A hit for the prefix alone (`ghp_`) proves nothing, because the rule of a scanner holds it
+too. A vague sentence such as "a token in the repository" reads like a public leak, also when
+the token stands in the local git configuration and was never committed.
 
 ## 1. Scan the full history for secrets
 
