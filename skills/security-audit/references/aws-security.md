@@ -233,6 +233,8 @@ Weigh two effects before you change a policy to the second form:
 - The binding to the ID is a protection: whoever may delete and create users cannot take over the rights of an old name. The second form gives that up.
 - For a **role**, a permissions boundary or a session policy does not limit what the second form grants, unless it holds an explicit deny (same AWS page). For an IAM user in the same account nothing changes here: a grant to the ARN of the user is not limited by the boundary either ([AWS: permissions boundaries](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)).
 
+The scanner `scripts/scanners/aws.sh` and the checkpoint SA-AWS-03 do not read the `Condition`. They report the second form as an error, and the scanner ends with exit code 1.
+
 Roles below `aws-reserved/sso.amazonaws.com/` belong to IAM Identity Center, which creates and manages them. Change the [permission set](https://docs.aws.amazon.com/singlesignon/latest/userguide/permissionsetsconcept.html) and not the role. The name of such a role ends in a suffix that can change, so a policy needs a wildcard there. A wildcard is not a fixed value, so do not combine it with `"Principal": "*"`. Name the account ([AWS: referencing permission sets](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)):
 
 ```json
