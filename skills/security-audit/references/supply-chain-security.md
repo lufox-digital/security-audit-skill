@@ -748,18 +748,24 @@ else
 fi
 ```
 
-The signer is the part of the `URI:` line between `https://github.com/` and `@`. Compare it with the release workflow of the project at that tag: it must be that workflow itself or the one that its `uses:` line calls.
+Each `URI:` line names one signer: the part between `https://github.com/` and `@`. A file can have more than one. A line with `dotcom.releases.github.com` is the record that GitHub writes for an immutable release; it names no build. The lookup does not check the signature or the file, so go through these steps and stop at the first result:
 
-| Result | Meaning |
-|---|---|
-| The signer is that workflow, and `gh attestation verify <artifact> --repo <owner>/<repo> --signer-workflow <signer>` passes | The file is genuine. If the project does not name the signer, its instruction is incomplete. For a release that ran on a tag push, repeat the check with `--source-ref refs/tags/<tag>`: without it, a genuine file of an older release passes under a newer file name. |
-| The signer is that workflow, and the check still fails | Compare the hash from `sha256sum <artifact>` with `$DIGEST` without its prefix `sha256:`. Different: a finding, you do not hold the published file. Equal: read the row on the former name below. If it does not explain the failure, report the error message of `gh`, not a changed file. |
-| The signer is another workflow | A finding. Do not repeat the check with this signer: it would confirm only what the attestation says about itself. |
-| The signer has a former name of the organisation | The file can be older than a rename, and `gh` rejects it under the new name. Compare the IDs that a rename does not change. The github-release skill has the commands in `references/ci-workflow-templates.md` with the values of Lufox; for another organisation, put in its names, its ID (`gh api orgs/<org> --jq .id`) and the date of its rename. |
-| Only `dotcom.releases.github.com` | The file has no build provenance. This is a finding only when the project promises one for it. |
-| `no certificate found` | No answer yet. After `no such release or file`, check the tag and the file name; if both are right, GitHub has no digest for the file. After `HTTP 404` or without an error line, the file has no attestation, or GitHub did not return it. If the names are right, run `gh attestation verify` on the file, with the workflow from the `uses:` line as `--signer-workflow`. |
-
-The lookup does not check the signature or the file, so it does not replace `gh attestation verify`.
+1. **Expected signer.** Open the release workflow of the project at that tag. The expected signer is that workflow, or the innermost workflow that it calls through `uses:` and that runs the attestation. A reference such as `@main` moves, so read a called workflow as it was on the date of the release: `git log -1 --before=<release date> -- <file>` in its repository names the commit. Never take the signer from the lookup: the check would then confirm only what the attestation says about itself.
+2. **Hash.** Compare the hash from `sha256sum <artifact>` with `$DIGEST` without its prefix `sha256:`.
+   - Different: **a finding**. You do not hold the file that the release offers.
+   - Equal, or GitHub has no digest for the file: go on. An equal hash does not prove the origin, because somebody with write access can replace the file of a release that is not immutable.
+   - `no such release or file`: correct the tag or the file name and start again. If both are right, GitHub has no digest; go on with step 4.
+3. **Signer in the lookup.**
+   - The expected signer is there, and it or the repository has a former name of the organisation, also when the workflow at that tag still uses that name: the release is older than a rename, and `gh` rejects it under the new name. The commands for this case are in the github-release skill, [`references/ci-workflow-templates.md`](https://github.com/lufox-digital/github-release-skill/blob/main/skills/github-release/references/ci-workflow-templates.md), with the values of Lufox. For another organisation, put in its names, its ID (`gh api orgs/<org> --jq .id`) and the date of its rename. Add `--source-ref` as in step 4. Their result decides.
+   - The expected signer is there under its current name, or `no certificate found` stands there without `HTTP 404`: go on.
+   - Only `dotcom.releases.github.com`, or `HTTP 404`: the file has no build provenance. **A finding** when the release workflow, read as in step 1, attests this file, or when the project promises it.
+   - Only other workflows: **a finding**.
+4. **Check.** Run `gh attestation verify <artifact> --repo <owner>/<repo> --signer-workflow <expected signer> --source-ref refs/tags/<tag>`.
+   - It passes: the file is genuine and belongs to this release. If a shared workflow signs and the project does not name it, only its instruction is incomplete.
+   - `got refs/tags/<other tag>`: **a finding**. The file belongs to another release.
+   - `got refs/heads/<branch>`: somebody started the release by hand. Repeat the check without `--source-ref`. Then only an equal hash in step 2 ties the file to the release. If the release is not immutable, the tag stays unproven: say so in the report. If other files of the same release name the tag, it is **a finding**.
+   - `HTTP 404` or `no attestations found`: the file has no attestation, so the rule of step 3 applies. Without a digest in step 2, a changed file gives the same message: report that the file is not verified.
+   - Another error: report the message of `gh`. Do not call the file changed.
 
 ### Verifying Composer Package Integrity
 
