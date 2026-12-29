@@ -865,6 +865,55 @@ final class NoHtmlTagsValidator extends ConstraintValidator
 }
 ```
 
+## A Filter Must Read Names Like the Decoder (CWE-178)
+
+A filter on raw input and the decoder behind it can disagree about a name. The filter
+looks up `job["volume"]`. The decoder also takes `Volume` or `VOLUME` for the same
+option. The filter finds nothing, and the decoder sets the option.
+
+Go's `encoding/json` and `mapstructure` ignore the case of a name without any
+configuration (measured with Go 1.27 and mapstructure 2.6.0). A `MatchName` function
+can make `mapstructure` ignore `-` and `_` too. PHP array keys and Python dicts compare
+exactly, so a decoder that folds names there does it in its own code: read that code.
+
+**Repair, in this order of preference:**
+
+1. **Check the decoded object.** After the decoding, each option has one name and one
+   type. A new spelling cannot get around the check.
+2. **If the filter needs the raw input**, for example because it removes keys, compare
+   names with the function that the decoder uses. A second function of your own differs
+   somewhere: `strings.ToLower` leaves `ſ` (U+017F) as it is, and `strings.EqualFold`
+   takes it for an `s`.
+
+If the input holds one option in two spellings, the decoder takes one of the values. A
+Go map has no fixed order, so it is not always the same one. Check each value, or refuse
+the input.
+
+**Do not repair the reported name only.** Read the whole way of a value from the input
+to the decoder, and list each comparison of a name on it. This search is a start. It
+does not find `==`, `case`, `delete` or a name in a constant:
+
+```bash
+grep -rnE '\["[A-Za-z_-]+"\]|ToLower\(|EqualFold\(' --include='*.go' .
+```
+
+**Prove it with a test that takes the options from the type.** A list of names that
+somebody wrote has the same gap as the filter. For each field of the target type
+(`reflect`), and for each spelling that the decoder takes:
+
+- send an input with the exact name, and one with the other spelling, through the real
+  way: filter, then decoder
+- with the restriction off, the exact name must set the field, or the test compares two
+  empty objects
+- with the restriction off and on, both finished objects must be equal
+
+lufox-digital/ofelia shows the cost of the shorter way. The
+[first repair](https://github.com/lufox-digital/ofelia/security/advisories/GHSA-h7m7-v83x-vfp3)
+covered the reported options in every spelling, in August 2026. Two other options of the
+same filter kept the exact lookup until the
+[second advisory](https://github.com/lufox-digital/ofelia/security/advisories/GHSA-h86m-r2wr-whvh)
+in December. The test above, run on the release with the first repair, names both options.
+
 ## Best Practices Summary
 
 | Area | Practice | Priority |
@@ -878,6 +927,7 @@ final class NoHtmlTagsValidator extends ConstraintValidator
 | Context encoding | Match encoding to output context (HTML, JS, URL, CSS) | Critical |
 | Input access | Use PSR-7 `ServerRequestInterface`, never superglobals | High |
 | Validation | Validate server-side even if client-side validation exists | Critical |
+| Filter before a decoder | Check the decoded object, or compare names with the decoder's function | Critical |
 | Type casting | Cast to expected types early: `(int)`, `(string)`, `(bool)` | Medium |
 
 ## Remediation Priority
