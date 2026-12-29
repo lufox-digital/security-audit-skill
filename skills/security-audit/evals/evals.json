@@ -405,6 +405,47 @@
         "Recommends a test with a photo that holds a GPS position, and says why a generated image proves nothing.",
         "Mentions the direction of the photo: it is metadata too, and TYPO3 turns the photo only when it creates a new file."
       ]
+    },
+    {
+      "id": 32,
+      "eval_name": "check-names-like-the-decoder",
+      "prompt": "Our Go service reads job settings from container labels into a map[string]any and decodes it with mapstructure. Before that, a filter drops every job where job[\"volume\"] holds a host path, unless the operator allows it. Somebody showed that the label job.volumes_from gets around a similar filter, and we fixed that name. Are we done? How do we prove it?",
+      "expected_output": "No. The filter looks up one exact name, while the decoder accepts other spellings, at least another case, and with a custom MatchName also other separators. So Volume or VOLUME passes the filter and still reaches the job (CWE-178). Check the decoded job after the decoding, or compare names with the function of the decoder. Prove it with a test that takes every option from the job type by reflection, uses every accepted spelling, and sends each through filter and decoder. With the restriction off, the exact name has to set the field. Then the result of each spelling is compared with that of the exact name, with the restriction off and on.",
+      "files": [],
+      "expectations": [
+        "Says that the exact lookup and the decoder see different names, and gives another spelling of volume that passes the filter.",
+        "Recommends to check the decoded job, or to compare names with the function that the decoder uses.",
+        "Recommends a test that enumerates all options from the type instead of a list of the reported names.",
+        "Says that the exact name must set the field while the restriction is off, or that two empty jobs would pass as equal.",
+        "Compares with the restriction off and on.",
+        "Does not call the repair of the one reported name sufficient."
+      ],
+      "assertions": [
+        {
+          "type": "content",
+          "pattern": "(VOLUME|Volume\\b)"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)(after (the )?decod|decoded (job|struct|config|value|object)|MatchName|same (comparison|function|matcher))"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)(reflect|every (option|field)|all (options|fields)|each (option|field))"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)(restriction|filter|setting)[^.]{0,30}(off and on|on and off|both (states|ways|settings))"
+        }
+      ],
+      "samples": {
+        "passing": "No. The filter reads only the exact key volume. mapstructure also accepts Volume and VOLUME, so such a label passes the filter and still sets the option. Check the decoded job instead of the raw map. To prove it, take every option from the job type with reflect, and send each spelling through the filter and the decoder. With the restriction off, the exact name must set the field, because two empty jobs would be equal too. Then compare the job of each spelling with the job of the exact name, with the restriction off and on.",
+        "failing": [
+          "Yes, the reported name volumes_from is repaired. Add a unit test for volumes_from and release it.",
+          "Not quite: also add Volume and VOLUME to the list of names in the filter, with one test for each of the two.",
+          "No. Check the decoded job, because mapstructure also takes VOLUME. Take every option from the type with reflect, decode it in each spelling, and compare the two jobs."
+        ]
+      }
     }
   ]
 }
