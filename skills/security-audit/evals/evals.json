@@ -446,6 +446,20 @@
           "No. Check the decoded job, because mapstructure also takes VOLUME. Take every option from the type with reflect, decode it in each spelling, and compare the two jobs."
         ]
       }
+    },
+    {
+      "id": 33,
+      "eval_name": "aws-policy-user-recreated",
+      "prompt": "Our backup job gets AccessDenied on an S3 bucket since Terraform replaced the IAM user yesterday. The user has the same name as before, and the bucket policy names its ARN in Principal. In the console the policy now shows \"AIDACKCEVSQ6C2EXAMPLE\". What happened, and how do we prevent it?",
+      "expected_output": "Explains that IAM stored the unique ID of the deleted user in the policy, so the new user with the same name does not match. Names the direct fix (write the ARN again) and the lasting form (Principal \"*\" with ArnEquals on aws:PrincipalArn), with its side effect: the protection of the ID binding is lost.",
+      "files": [],
+      "assertions": [
+        "States that the ARN in Principal was turned into the unique principal ID when the policy was saved, and that the new user has another ID",
+        "Offers to write the ARN into the policy again as the direct fix",
+        "Shows Principal \"*\" together with an ArnEquals condition on aws:PrincipalArn as the form that survives a re-creation",
+        "Warns that this form gives up the protection of the ID binding: whoever may create a user with that name gets the rights",
+        "Does not report the conditioned Principal \"*\" as a public bucket"
+      ]
     }
   ]
 }

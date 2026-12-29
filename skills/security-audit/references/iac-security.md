@@ -1014,7 +1014,7 @@ resource "aws_s3_bucket_versioning" "data" {
 acl\s*=\s*"public-read"
 acl\s*=\s*"public-read-write"
 
-# Wildcard principal in bucket policies
+# Wildcard principal in bucket policies (read the Condition first, see aws-security.md, "Public S3 Bucket")
 Principal\s*=\s*"\*"
 "Principal":\s*"\*"
 
