@@ -7,6 +7,41 @@ Auditing a repository **before it goes public** — or before pushing a local/pr
 
 `scripts/scanners/secrets.sh` and the Gitleaks job in [`ci-security-pipeline.md`](ci-security-pipeline.md) already scan history for *secrets* (the script runs `trufflehog git` when a `.git` directory is present). This reference adds what they don't cover: **AI-context-file** leak detection in history, the **removal/scrub** recipe, and the pre-publication workflow that ties scanning and remediation together.
 
+## Say where a found secret stands
+
+The first sentence of the report names one of three places:
+
+- **Committed:** the repository, the commit, and whether the repository is public or private.
+- **In a tracked file, not committed:** the file, and whether the change is staged. The next
+  commit would publish it.
+- **Only local:** the file, and that it is not under version control.
+
+Look before you write one of these words. Search the whole value in a clone that has every
+branch and the full history (`git clone --mirror`). The command takes the value from the
+variable `VALUE` and never prints it. It reads merge commits too, and it ignores your own
+Git configuration, because a setting such as `textconv` can hide a match:
+
+```bash
+(
+  set +x; set -o pipefail
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    git log --all -m -p --text --format='commit %H' |
+    LC_ALL=C awk 'NR == FNR { if (FNR > 1 || $0 == "") exit 2; value = $0; next }
+      /^commit [0-9a-f]+$/ { id = $2 }
+      /^[+-]/ && index($0, value) { print id }' <(printf '%s\n' "$VALUE") - | sort -u
+)
+echo "status $?"
+```
+
+It prints the ids of the commits that added or removed the value in a file. Only status 0
+without an id means: not in a file on the branches of this clone. Any other status proves
+nothing. For a secret of several lines, such as a private key, search for one line from its
+middle.
+
+A hit for the prefix alone (`ghp_`) proves nothing, because the rule of a scanner holds it
+too. A vague sentence such as "a token in the repository" reads like a public leak, also when
+the token stands in the local git configuration and was never committed.
+
 ## 1. Scan the full history for secrets
 
 A shallow clone or a `HEAD`-only scan misses secrets introduced and later removed. First make sure the clone has full history, then walk the entire commit graph:
