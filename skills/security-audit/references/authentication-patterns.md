@@ -424,6 +424,60 @@ final class JwtIssuer
 
 ---
 
+## Allow Lists for an External Sign-In
+
+An application that signs users in through an identity provider (OAuth 2.0, OpenID Connect, SAML) often keeps its own list of the people who may enter. The entries of this list must be identifiers that the provider never gives to another account. A login name, a display name and an e-mail address can change. The old value is then free, another account can take it, and that account gets the access of the first person (CWE-863). Two accounts can even hold the same display name at the same time.
+
+OpenID Connect Core 1.0, section 5.7, names `iss` and `sub` together as the only stable identifier of a user, and forbids `email`, `preferred_username` and `name` for this purpose. For a plain OAuth 2.0 provider use the user id that never changes, from its profile endpoint. For SAML use a persistent `NameID`.
+
+### Bind the Entry to the User Id
+
+```php
+<?php
+
+declare(strict_types=1);
+
+// VULNERABLE: whoever holds the login name today gets in
+$allowed = ['alice.example', 'bob.example'];
+$granted = in_array($claims['preferred_username'] ?? '', $allowed, true);
+
+// SECURE: issuer and subject decide, the name is only a label for people
+$allowed = [
+    'https://id.example.com' => [
+        '1042' => 'alice.example',
+        '1077' => 'bob.example',
+    ],
+];
+$name = $allowed[$claims['iss'] ?? ''][(string) ($claims['sub'] ?? '')] ?? null;
+$granted = $name !== null;
+```
+
+Let an OpenID Connect library validate the ID token, and send a `nonce` with every sign-in request. Read in the code of the library that it refuses each of these tokens, and add a check that is missing:
+
+- the client id is not in `aud`, which can be a string or a list
+- `aud` holds another audience that you do not trust
+- the `nonce` is missing or is not the one that you sent
+
+Do not use the `JwtValidator` of "JWT Best Practices" for an ID token: it refuses every list and does not check the `nonce`.
+
+`$claims` is the validated payload as an array: write `$claims = (array) $payload;` for a `stdClass` result, and for a token object call its method that returns all claims as an array. Use the name from the list inside the application, not the name that the provider sends.
+
+**The list decides on every request, not only at the sign-in.** A person who leaves the list keeps a running session or an issued token otherwise. Check the list for each request, or end the sessions and revoke the tokens of this person when the list changes.
+
+**Tests.** Run every case:
+
+| Case | Expected |
+|---|---|
+| a listed id with its name | access |
+| a listed id after the person changed the login name | access |
+| another id with a listed name | refused |
+| a listed subject from another issuer | refused |
+| no id in the profile | refused |
+| an empty list or a list that cannot be read | refused for everybody |
+| a session of a person who left the list | refused |
+
+---
+
 ## Multi-Factor Authentication (MFA/TOTP)
 
 ### TOTP Implementation
@@ -1048,6 +1102,14 @@ grep -rn "rejectUnsolicitedResponsesWithInResponseTo" --include="*.php" src/ Cla
 
 **Expected:** after `login()` with `$stay = true` the SP stores `Auth::getLastRequestID()` for this browser and passes it to `processResponse($id)` / `isValid($id)`, which then also rejects a response without `InResponseTo`. `strict` is `true`: without strict mode php-saml skips the `InResponseTo` comparison even when it receives the request ID. `security.rejectUnsolicitedResponsesWithInResponseTo` is on; it only rejects a response with `InResponseTo` when no ID was passed, so it binds nothing alone. IdP-initiated login (no `InResponseTo`) is an explicit opt-in, and the opt-in is no mitigation: no request ID binds an unsolicited response to the browser, so login CSRF stays open for every settings record that enables it. Report enabled IdP-initiated login as a finding unless the owner accepted that risk in writing. The IdP's POST to the ACS is cross-site, so a session cookie with `SameSite=Lax` (TYPO3 FE default; BE is `Strict`) is not sent with it: the ID needs its own cookie with `SameSite=None; Secure; HttpOnly`, HMAC-signed and valid for minutes. Over HTTPS the cookie name carries the `__Host-` prefix: a signed value is not bound to the browser, so an attacker who can set cookies for the host (a sibling subdomain with `Domain=`, or plain HTTP without HSTS) could otherwise plant the cookie of their own login. Where IdP-initiated login is switched on and the IdP signs only the assertion, the outer `InResponseTo` can be deleted, and php-saml then skips the `SubjectConfirmationData/@InResponseTo` comparison: read that attribute too and treat it like an outer one. Reference fix: [lufox-digital/t3x-nr-saml-auth#136](https://github.com/lufox-digital/t3x-nr-saml-auth/pull/136).
 
+### Allow Lists Bound to a Name
+
+```bash
+# Login name, display name or e-mail address from an identity provider; read each hit:
+# a label is fine, an access decision or the lookup of a local account is a finding
+grep -rnE "preferred_username|get(Nickname|Name|Email)\(|\[['\"](login|username|nickname|name|email)['\"]\]|->(login|username|nickname|email)([^A-Za-z0-9_(]|$)" --include="*.php" src/ Classes/
+```
+
 ### Missing MFA
 
 ```bash
@@ -1218,6 +1280,8 @@ final class RateLimitingTest extends TestCase
 | High | No rate limiting on authentication endpoints | 24 hours |
 | High | Missing account lockout | 24 hours |
 | High | Timing-unsafe token comparison | 48 hours |
+| High | Allow list for an external sign-in holds display names or unverified e-mail addresses | 48 hours |
+| Medium | Allow list for an external sign-in holds login names | 1 week |
 | Medium | No password rehashing on algorithm upgrade | 1 week |
 | Medium | Missing MFA support | 2 weeks |
 | Medium | Insecure session cookie configuration | 1 week |
@@ -1257,5 +1321,6 @@ Logout, the session end in the first table row, and a password change made throu
 - `api-key-encryption.md` -- Secure key storage patterns
 - `security-logging.md` -- Logging authentication events
 - PHP password hashing: https://www.php.net/manual/en/function.password-hash.php
+- OpenID Connect Core 1.0, section 5.7 "Claim Stability and Uniqueness": https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability
 - OWASP Authentication Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html
 - OWASP Session Management Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html
