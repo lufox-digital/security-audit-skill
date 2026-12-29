@@ -106,7 +106,7 @@ resource "aws_iam_role" "cross_account" {
 }
 ```
 
-**Detection regex:** `"Principal"\s*:\s*\{\s*"AWS"\s*:\s*"\*"\s*\}|"Principal"\s*:\s*"\*"` (report the hit unless the `Condition` names the allowed principal, account or organization)
+**Detection regex:** `"Principal"\s*:\s*\{\s*"AWS"\s*:\s*"\*"\s*\}|"Principal"\s*:\s*"\*"` (report the hit unless the `Condition` names the allowed principal, account or organization, with an operator that does not end in `IfExists`)
 **Severity:** error
 
 ### iam:PassRole Abuse
@@ -195,7 +195,13 @@ resource "aws_s3_bucket_acl" "private" {
 **Detection regex:** `"Principal"\s*:\s*"\*"[^}]*s3:|s3[^}]*"Principal"\s*:\s*"\*"`
 **Severity:** error
 
-Read the `Condition` before you report the hit, the regex does not see it. A statement with `"Principal": "*"` is not public when the `Condition` holds a fixed value for one of the keys that AWS lists for this check, for example `aws:SourceVpc` with one VPC, or a key that names one AWS principal ([S3 Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)). A value with a wildcard is not fixed. Any other key leaves the bucket public: `aws:SecureTransport` only asks for TLS.
+Read the `Condition` before you report the hit, the regex does not see it. A statement with `"Principal": "*"` is not public when the `Condition` holds a fixed value for one of the keys that AWS lists for this check, for example `aws:SourceVpc` with one VPC, or a key that names one AWS principal ([S3 Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)). These cases stay public:
+
+- **Another key.** `aws:SecureTransport` only asks for TLS.
+- **A value with a wildcard.** One exception for a bucket policy: `s3:DataAccessPointArn` can hold a wildcard for the name of the access point when the account ID is fixed.
+- **A broad `aws:SourceIp` range.** AWS counts a range wider than `/8` for IPv4 or `/32` for IPv6 as public, for example `0.0.0.0/1`. Private ranges (RFC 1918) are excepted.
+
+An operator that ends in `IfExists`, such as `StringEqualsIfExists`, is true when the request does not carry the key ([condition operators](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html)). A request from the internet carries no `aws:SourceVpc`, so such a condition does not keep it out. Report the hit.
 
 ### Resource Policy That Loses Its User After a Re-creation
 
