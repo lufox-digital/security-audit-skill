@@ -654,7 +654,9 @@ owner agreed in writing:
   In Traefik 3.8.3, with `period: 1m` and an `average` below 60, that takes
   `1 + 60 / average` seconds. Example: `average: 2` with `burst: 3` looks like 2 requests
   each minute, but a client that waits a little longer than 31 seconds gets 3 requests
-  again. Keep the burst small, because the burst decides here.
+  again. With such pauses a client reaches `burst * 60 / (1 + 60 / average)` requests in a
+  minute, on average over a longer time, here about 6. This holds for a limit for all
+  clients too, so choose the burst by this number and not by the average.
 - **Another spelling of the host name.** A limit for all clients together that counts by
   host name can count `Example.com` and `example.com` apart, so each spelling has its own
   count. Count by a request header that the proxy itself overwrites with one fixed value,
@@ -683,9 +685,9 @@ http:
           X-Limit-Key: all     # overwrites what the client sends
     limit-all:
       rateLimit:
-        average: 30
+        average: 6           # with pauses 6 * 60 / 11, on average about 33 in a minute
         period: 1m
-        burst: 30
+        burst: 6
         sourceCriterion:
           requestHeaderName: X-Limit-Key
   routers:
@@ -694,6 +696,17 @@ http:
       middlewares: [limit-client, limit-key, limit-all]   # limit-key before limit-all
       service: app
 ```
+
+Conditions of this example:
+
+- Traefik sees the address of the client itself. Behind another proxy or a load balancer
+  it sees that one, and all clients share one count. Then set `ipStrategy.depth` to the
+  number of proxies in front of Traefik that you run, and let only these set
+  `X-Forwarded-For` (`forwardedHeaders.trustedIPs` of the entry point).
+- One Traefik. Each instance counts on its own, so two instances allow twice as much.
+  Shared counts need `rateLimit.redis`.
+- Without Redis the count is not exact: requests that arrive at the same moment, when no
+  count exists yet, can each get a full burst.
 
 A test needs a control: the same request from a client that is below the limit must
 pass, else the limit only looks strict because everything fails.
