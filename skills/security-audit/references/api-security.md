@@ -638,6 +638,66 @@ $searchLimiter = new RateLimiterFactory([
 ], $cacheStorage);
 ```
 
+#### Ways Around a Rate Limit
+
+A limit that exists can still be useless. Test each of these with real requests, also
+when the limit is in a reverse proxy. Use a test instance of your own, or a system whose
+owner agreed in writing:
+
+- **Another method.** A rule for `POST` alone misses `PUT`, `PATCH` and `DELETE`.
+  List every method that writes, then test each one.
+- **Another address of the same line.** An IPv6 customer often has a `/56` or a
+  `/48`, so 256 or 65,536 networks of 64 bits. A limit for each address or for each
+  `/64` counts almost nothing. Count IPv6 by `/48` and accept that neighbours can share
+  the count.
+- **A pause.** A limiter that forgets an idle client gives the whole burst again.
+  In Traefik 3.8.3, with `period: 1m` and an `average` below 60, that takes
+  `1 + 60 / average` seconds. Example: `average: 2` with `burst: 3` looks like 2 requests
+  each minute, but a client that waits a little longer than 31 seconds gets 3 requests
+  again. Keep the burst small, because the burst decides here.
+- **Another spelling of the host name.** A limit for all clients together that counts by
+  host name can count `Example.com` and `example.com` apart, so each spelling has its own
+  count. Count by a request header that the proxy itself overwrites with one fixed value,
+  as `limit-all` in the example does.
+- **Many clients at once.** The limit for one client says nothing about all of them.
+  When each request costs storage or money, add a second limit for all clients
+  together, and say what a user sees when somebody else has used it up.
+
+Traefik, dynamic configuration, both limits on one router. The service `app` is yours and
+not part of the example:
+
+```yaml
+http:
+  middlewares:
+    limit-client:
+      rateLimit:
+        average: 2
+        period: 1m
+        burst: 3
+        sourceCriterion:
+          ipStrategy:
+            ipv6Subnet: 48
+    limit-key:
+      headers:
+        customRequestHeaders:
+          X-Limit-Key: all     # overwrites what the client sends
+    limit-all:
+      rateLimit:
+        average: 30
+        period: 1m
+        burst: 30
+        sourceCriterion:
+          requestHeaderName: X-Limit-Key
+  routers:
+    write:
+      rule: "Host(`example.com`) && !(Method(`GET`) || Method(`HEAD`) || Method(`OPTIONS`))"
+      middlewares: [limit-client, limit-key, limit-all]   # limit-key before limit-all
+      service: app
+```
+
+A test needs a control: the same request from a client that is below the limit must
+pass, else the limit only looks strict because everything fails.
+
 ---
 
 ### API5:2025 - Broken Function-Level Authorization
@@ -1703,7 +1763,7 @@ class OrderController
 
 ### Rate Limiting and Resource Protection
 
-- [ ] Implement per-user and per-IP rate limiting on all API endpoints
+- [ ] Implement per-user and per-IP rate limiting (IPv6: per `/48`) on all API endpoints
 - [ ] Apply stricter rate limits on authentication, registration, and password reset endpoints
 - [ ] Enforce maximum pagination size (e.g., max 100 items per page)
 - [ ] Set timeouts on outbound HTTP requests to prevent resource exhaustion
