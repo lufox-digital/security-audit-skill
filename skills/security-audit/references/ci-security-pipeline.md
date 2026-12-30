@@ -509,6 +509,28 @@ Psalm's taint analysis tracks data flow from user-controlled sources to security
           sarif_file: psalm-taint.sarif
 ```
 
+**Read the result by type, not by the word `ERROR`.** The label of a taint finding in the console output depends on the major version of Psalm (measured with 5.26.1, 6.24.0 and 7.59.0):
+
+| Psalm | Without `--taint-analysis` | Label of a taint finding |
+|---|---|---|
+| 5 and 6 | shows no taint finding | `ERROR: TaintedHtml` |
+| 7 | shows taint findings | `SECURITY: TaintedHtml` |
+
+On Psalm 7, a filter for `ERROR` hides every taint finding, so the log looks as if the dangerous class were clean. Colored output adds a second trap: a color code stands between the label and the colon, so a search for `ERROR:` or `SECURITY:` finds nothing. Read the JSON output instead. The type of every taint finding starts with `Tainted` in all three versions:
+
+```bash
+code=0
+vendor/bin/psalm --taint-analysis --show-info=true --output-format=json > psalm.json || code=$?
+case "$code" in
+  0|2) jq -r '.[] | select(.type | startswith("Tainted")) | "\(.file_name):\(.line_from) \(.type) \(.severity)"' psalm.json ;;
+  *) echo "Psalm did not finish, exit code $code" >&2; false ;;
+esac
+```
+
+`--show-info=true` is necessary: without it, Psalm leaves out each finding that `psalm.xml` or a baseline lowers to `info`. Such a finding does not change the exit code. Exit code 0 therefore means that Psalm found nothing above the level `info`, and 2 means that it found an error. With any other code Psalm did not finish, and an empty report proves nothing. The block only lists the taint findings, and it succeeds when there are some. A CI job that has to fail on errors uses the exit code of Psalm. `@psalm-suppress` in the code can hide a taint finding even with this option (seen with 7.59.0), so search the code for `@psalm-suppress` too.
+
+After a change to the configuration, prove that the scan still finds a fault. Put `echo (string) ($_GET['q'] ?? '');` into a method of a scanned class, expect `TaintedHtml`, and remove the line again.
+
 **Psalm taint sources and sinks:**
 
 ```php
