@@ -520,14 +520,14 @@ On Psalm 7, a filter for `ERROR` hides every taint finding, so the log looks as 
 
 ```bash
 code=0
-vendor/bin/psalm --taint-analysis --output-format=json > psalm.json || code=$?
+vendor/bin/psalm --taint-analysis --show-info=true --output-format=json > psalm.json || code=$?
 case "$code" in
-  0|2) jq -r '.[] | select(.type | startswith("Tainted")) | "\(.file_name):\(.line_from) \(.type)"' psalm.json ;;
+  0|2) jq -r '.[] | select(.type | startswith("Tainted")) | "\(.file_name):\(.line_from) \(.type) \(.severity)"' psalm.json ;;
   *) echo "Psalm did not finish, exit code $code" >&2; false ;;
 esac
 ```
 
-Exit code 0 means that Psalm found nothing, and 2 means that it found something. With any other code Psalm did not finish, and an empty report proves nothing. The block only lists the taint findings, and it succeeds when there are some. A CI job that has to fail on findings uses the exit code of Psalm.
+`--show-info=true` is necessary: without it, Psalm leaves out each finding that `psalm.xml` or a baseline lowers to `info`. Such a finding does not change the exit code. Exit code 0 therefore means that Psalm found nothing above the level `info`, and 2 means that it found an error. With any other code Psalm did not finish, and an empty report proves nothing. The block only lists the taint findings, and it succeeds when there are some. A CI job that has to fail on errors uses the exit code of Psalm. `@psalm-suppress` in the code can hide a taint finding even with this option (seen with 7.59.0), so search the code for `@psalm-suppress` too.
 
 After a change to the configuration, prove that the scan still finds a fault. Put `echo (string) ($_GET['q'] ?? '');` into a method of a scanned class, expect `TaintedHtml`, and remove the line again.
 
