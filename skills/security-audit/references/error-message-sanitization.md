@@ -280,6 +280,29 @@ final class ItemController extends ActionController
 }
 ```
 
+Two places in Extbase bypass a correct catch block (read in TYPO3 11.5.41 and
+13.4.20):
+
+- **The default `errorAction()` names your code.** Extbase runs it instead of the
+  action when an argument is invalid. Without a `__referrer` argument, its body is
+  "Validation failed while trying to call `<class>-><action>()`" with the status
+  400. A controller that answers AJAX requests overrides it, returns a general
+  message and does not call `addErrorFlashMessage()`, whose default text also
+  names class and action. The override does not cover a missing required
+  argument, a record that is not found for a required argument, or an exception
+  in the property mapping, for example an identity that is no UID: these throw
+  before `errorAction()`. Test them separately. A simple conversion error, such
+  as `abc` for an integer, does reach `errorAction()`.
+- **A refused write is tried again outside your catch block.** `add()` and
+  `update()` only queue a record. After the action, the Extbase `Bootstrap` calls
+  `persistAll()`. Call `persistAll()` yourself inside the `try`; otherwise the
+  first write happens in the `Bootstrap`, and your catch block never runs. When
+  `persistAll()` throws, the record stays queued and the `Bootstrap` tries it
+  again, so call `clearState()` on the `PersistenceManager` in the catch block.
+  `clearState()` drops all queued changes and does not undo rows that are already
+  written. Test it with a write that the database refuses, not only with a read
+  that fails.
+
 ### Detection Patterns
 
 ```bash

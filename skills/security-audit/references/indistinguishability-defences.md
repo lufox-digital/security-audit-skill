@@ -10,7 +10,7 @@ record, a synthetic delay. The defence only works if an observer cannot
 distinguish the two. Getting that wrong is subtle, and the failure is silent:
 the code looks defensive, the tests pass, and the oracle is still open.
 
-Three rules, each of which has been violated in a shipped fix.
+Four rules; the first three have each been violated in a shipped fix.
 
 ## 1. Never derive a published value from material that also selected its shape
 
@@ -81,6 +81,43 @@ is the attacker's position. Two failure modes to avoid:
 Report the measurement, not the intent: *"47 of 47 decoys satisfied the
 attacker's relation before, none beyond chance after"* is a result;
 *"decoys are now indistinguishable"* is a claim.
+
+## 4. The two paths must accept and refuse the same requests
+
+A neutral answer to "is this address registered?" often sits behind an early
+return: the known case answers at once, the unknown case runs on through
+conversion, storage and mail. Every request that only the longer path refuses is
+an oracle, and a cheap one, because a refused request stores nothing and can be
+repeated.
+
+- **Leave out each optional field.** A missing field that only the second path
+  reads becomes a type error or a warning there. Validate and set defaults
+  before the lookup that decides the branch.
+- **Send values that the validation accepts and the storage refuses:** an ID
+  above the range of its column, a text longer than its column, a relation to a
+  record of another kind. Compare the limits of the schema with those of the
+  columns, and refuse in the validation, before the lookup, everything that the
+  storage refuses. The one exception is a duplicate of the subject itself: a
+  validation error for it would be the oracle, so it gets the neutral answer.
+- **Look at the state after the answer.** A voucher, code or quota that only the
+  new case uses up tells the same thing one request later. Use it up only after
+  the address is confirmed.
+
+A test sends each variation once for a known and once for an unknown subject.
+Take a new unknown subject, or reset the storage, for every variation, because an
+accepted request makes the subject known. Use subjects of the same length.
+Compare status, headers and body. Replace only the exact subject that the request
+sent and values that also change between two identical requests for the same known
+subject, and compare the length and format of what you replace. A test that sends
+only the complete form passes while this oracle is open.
+
+### The exception for the owner needs a proven address
+
+The owner of the address may get the exact answer. Being signed in with an
+account that carries the address is no proof: where registration signs people in
+before they open the link in the mail, anyone can create that account. Require a
+confirmation of exactly this address (a change of the address resets it), or a
+request that presents a secret sent to the address.
 
 ## Related shapes
 
