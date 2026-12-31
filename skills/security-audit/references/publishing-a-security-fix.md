@@ -21,11 +21,12 @@ Until section 4 tells you to push, keep the branch on your computer or in a priv
 In the commands, `<base>` is the target branch on the server after `git fetch`, for example `origin/main`. A local
 `main` can hold commits that nobody else has, and the range would leave them out.
 
-Rebase the branch onto `<base>` first, because `git log -p` shows no difference for a merge commit. Then write all
-commits into a file outside the repository and read it from the first to the last line:
+Read the branch as it is, before any rebase: a plain `git rebase` drops a change that exists only in a merge commit.
+`-m` shows what each merge commit changed, which `git log -p` alone leaves out. Write all commits into a file outside
+the repository and read it from the first to the last line:
 
 ```bash
-git log -p --text --format='commit %h%n%B' <base>..<branch> > <file outside the repository>
+git log -p -m --text --format='commit %h%n%B' <base>..<branch> > <file outside the repository>
 ```
 
 Look for each sentence, comment, test name, file name and document that describes how the old code behaved, or how
@@ -40,13 +41,17 @@ removed a piece of text, the oldest first. The first line is the commit that int
 on one line and holds no apostrophe:
 
 ```bash
-git log --reverse --oneline -S'<text>' <base>..<branch>
+git log -m --reverse --oneline -S'<text>' <base>..<branch>
 ```
 
-`-S` reads the files, not the messages. For a message, use `git log --oneline --fixed-strings --grep='<text>'` with
-the same range. When several commits need a correction, it is simpler to build the branch anew: after the rebase of
-section 1, `git reset --soft <base>` keeps the changes and removes the commits. Then correct the files, stage them
-with `git add`, and commit again. Without `git add`, the new commit holds the old text.
+`-S` reads the content of the files, not their names or the messages. For a file name, use
+`git log -m --reverse --oneline <base>..<branch> -- ':/<path>'`. For a message, use
+`git log --oneline --fixed-strings --grep='<text>'` with the same range.
+
+When several commits need a correction, or when the branch holds a merge commit, build the branch anew. Bring it up to
+date with `git merge <base>`. Then `git reset --soft <base>` keeps all changes, those of merge commits too, and
+removes the commits. Correct the files, stage them with `git add`, and commit again. Without `git add`, the new commit
+holds the old text.
 
 Repeat section 1 on the new branch until no added line and no message describes how the old code could be used. Lines
 that the branch removes are public already.
