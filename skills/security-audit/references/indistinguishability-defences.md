@@ -105,10 +105,11 @@ repeated.
 
 A test sends each variation once for a known and once for an unknown subject.
 Take a new unknown subject, or reset the storage, for every variation, because an
-accepted request makes the subject known. Compare status, headers and body;
-replace only values that also change between two identical requests for the same
-known subject. A test that sends only the complete form passes while this oracle
-is open.
+accepted request makes the subject known. Use subjects of the same length.
+Compare status, headers and body. Replace only the exact subject that the request
+sent and values that also change between two identical requests for the same known
+subject, and compare the length and format of what you replace. A test that sends
+only the complete form passes while this oracle is open.
 
 ### The exception for the owner needs a proven address
 
