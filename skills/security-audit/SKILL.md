@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: CC-BY-SA-4.0
 # SPDX-FileCopyrightText: Lufox Digital GmbH
 name: security-audit
-description: "Use when conducting security assessments — OWASP Top 10 / API / LLM, CWE Top 25, CVSS scoring — auditing PHP/TYPO3, APIs, frontend, Terraform/K8s/Docker IaC, AWS cloud, AI agent configs, or scanning dependencies. Also use when fixing a reported vulnerability or a repository security advisory."
+description: "Use when conducting security assessments — OWASP Top 10 / API / LLM, CWE Top 25, CVSS scoring — auditing PHP/TYPO3, APIs, frontend, Terraform/K8s/Docker IaC, AWS cloud, AI agent configs, or scanning dependencies. Also use when fixing a reported vulnerability, a weakness that you found yourself, or a repository security advisory."
 license: "(MIT AND CC-BY-SA-4.0). See LICENSE-MIT and LICENSE-CC-BY-SA-4.0"
 compatibility: "Requires uv (runs the hook on Python 3.11 or later), grep, jq, gh CLI; check-security-txt.py needs Python 3.12 or later, and gpg for signature checks."
 metadata:
@@ -39,6 +39,7 @@ Security audit patterns (OWASP Top 10, LLM Top 10 2025, CWE Top 25 2025, CVSS v4
 - **DevSecOps**: ci-security-pipeline, supply-chain-security, automated-scanning, gha-security, git-history-secrets
 - **Incident**: supply-chain-incident-response
 - **Fixing a reported vulnerability** in a client that builds request URLs from keys or ids: path-traversal-prevention § Identifiers in Outgoing Request Paths
+- **Before a fix becomes public**, also for a weakness that you found yourself: [publishing-a-security-fix](references/publishing-a-security-fix.md) — commits, tests and notes that others can read, and the order of push, release and advisory
 - **Fixing broken access control** by reading with the user's own credentials instead of a service account: authentication-patterns § Fixes That Change Which Identity Reads
 
 ## Security Checklist

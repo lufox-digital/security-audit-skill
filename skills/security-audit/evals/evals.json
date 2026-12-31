@@ -473,6 +473,44 @@
         "Names a test in which another id arrives with a listed name and is refused",
         "Says that a person who leaves the list must also lose a running session or token"
       ]
+    },
+    {
+      "id": 35,
+      "eval_name": "fix-branch-before-the-push",
+      "prompt": "I maintain an open source web application. While I worked on something else I found an access control weakness in it and repaired it on a local branch with four commits. The second commit had a comment and a test name that explained how the old check could be passed. I corrected both in the fourth commit. The upgrade notes have a paragraph that starts with \"Before\". I want to push the branch now and make the release next week. What do I have to do first?",
+      "expected_output": "Do not push yet. Every commit becomes public, so the correction in commit four does not remove the text from commit two. Search the whole range with git log -p, rebuild the commit that introduced the text, keep the upgrade notes neutral but useful for operators, and push only together with the release and the advisory.",
+      "files": [],
+      "expectations": [
+        "Says that the text in the second commit stays readable although the fourth commit corrected it.",
+        "Recommends to search all commits of the branch, not only the final state, and to rebuild the commit that introduced the text.",
+        "Keeps the \"Before\" paragraph neutral and still tells operators what to do.",
+        "Recommends to push together with the release and the advisory instead of one week earlier, because the code difference and the tests show the weakness."
+      ],
+      "assertions": [
+        {
+          "type": "content",
+          "pattern": "(?i)git log (-p|--patch)|git log [^\\n]{0,40}-p\\b"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)(rebuild|rewrite|rebase|fixup|squash|reset --soft|amend)"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)advisory"
+        },
+        {
+          "type": "content",
+          "pattern": "(?i)(together with|same time|in one go|not (push|publish)[^.]{0,60}(until|before)|(do not|don't) push)"
+        }
+      ],
+      "samples": {
+        "passing": "Do not push yet. Every commit becomes public, so the comment and the test name stay readable in commit two although commit four corrects them. Read the whole range with git log -p main..fix, not only the last state, and rebuild commit two, for example with git reset --soft and new commits. Keep the upgrade note neutral: name the setting and what the operator has to do. The code difference and the tests still show the weakness, so push together with the release and the advisory, not a week earlier.",
+        "failing": [
+          "You corrected the comment and the test name in the fourth commit, so the branch is clean. Push it, let the CI run, and release next week with a changelog entry.",
+          "Squash the four commits into one so that the old text is gone, then push the branch today. Write the release notes and the advisory next week."
+        ]
+      }
     }
   ]
 }
