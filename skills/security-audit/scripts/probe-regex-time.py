@@ -34,7 +34,7 @@ import re
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 CLASSES = "aA0 -_./:"
 ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}
@@ -58,10 +58,38 @@ def alphabet(pattern: str, limit: int) -> str:
     The signs of the syntax come last: in a class such as [*] they are characters.
     """
     escaped = [ESCAPES[c] for c in re.findall(r"\\([tnrfv])", pattern)]
-    bare = re.sub(r"\\[A-Za-z]|\(\?[a-zA-Z:=!<>-]*", "", pattern)
+    # Escapes such as \w, and the head of a group such as (?: or (?<name>.
+    bare = re.sub(
+        r"\\[A-Za-z]|\(\?(?:P?<[A-Za-z_]\w*>|P=\w+|<?[=!]|[:>]|[A-Za-z-]+[:)])",
+        "",
+        pattern,
+    )
     plain = [c for c in bare if c not in SYNTAX]
     signs = [c for c in bare if c in SYNTAX]
     return "".join(dict.fromkeys([*escaped, *plain, *CLASSES, *signs]))[:limit]
+
+
+def units(chars: str) -> Iterator[tuple[str, tuple[str, ...]]]:
+    """Each unit to repeat, with the endings to try behind it."""
+    for size in (1, 2, 3):
+        # Which character makes the match fail depends on the pattern. Trying all
+        # of them is cheap for the units of one character only.
+        ends = tuple(dict.fromkeys([*ENDS, *chars])) if size == 1 else ENDS
+        for unit in map("".join, itertools.product(chars, repeat=size)):
+            # "aa" repeats "a": only the shortest unit of a text counts.
+            if size == 1 or len(set(unit)) > 1:
+                yield unit, ends
+
+
+def is_slow(regex: re.Pattern[str], text: str, limit: float) -> bool:
+    try:
+        signal.setitimer(signal.ITIMER_REAL, limit)
+        regex.search(text)
+    except Slow:
+        return True
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return False
 
 
 def slow_texts(
@@ -75,37 +103,28 @@ def slow_texts(
     """How many texts ran, and a description of the slow ones."""
     count = 0
     found: list[str] = []
-    for size in (1, 2, 3):
-        # Which character makes the match fail depends on the pattern. Trying all
-        # of them is cheap for the units of one character only.
-        ends = dict.fromkeys([*ENDS, *chars]) if size == 1 else ENDS
-        for unit in map("".join, itertools.product(chars, repeat=size)):
-            # "aa" repeats "a": only the shortest unit of a text counts.
-            if size > 1 and len(set(unit)) == 1:
-                continue
-            text = before + (unit * (length // size + 1))[:length]
-            for end in ends:
-                count += 1
-                try:
-                    signal.setitimer(signal.ITIMER_REAL, limit)
-                    regex.search(text + end)
-                except Slow:
-                    start = f"{before!r}, then " if before else ""
-                    found.append(
-                        f"{start}{unit!r} repeated to {length} characters, then {end!r}"
-                    )
-                    break
-                finally:
-                    signal.setitimer(signal.ITIMER_REAL, 0)
-            if len(found) >= most:
-                return count, found
+    for unit, ends in units(chars):
+        for end in ends:
+            # The start and the ending belong to the length.
+            room = length - len(before) - len(end)
+            count += 1
+            if is_slow(
+                regex, before + (unit * (room // len(unit) + 1))[:room] + end, limit
+            ):
+                start = f"{before!r}, then " if before else ""
+                found.append(
+                    f"{start}{unit!r} repeated to {room} characters, then {end!r}"
+                )
+                break
+        if len(found) >= most:
+            break
     return count, found
 
 
-def between[T: (int, float)](
-    kind: Callable[[str], T], least: float, most: float
-) -> Callable[[str], T]:
-    def check(value: str) -> T:
+def between(
+    kind: Callable[[str], float], least: float, most: float
+) -> Callable[[str], float]:
+    def check(value: str) -> float:
         number = kind(value)
         # Written so that "nan" fails too.
         if not least <= number <= most:
@@ -161,10 +180,16 @@ def main(argv: list[str]) -> int:
         | re.DOTALL * args.dot_all
         | re.MULTILINE * args.multiline
     )
+    if args.length < len(args.before) + 2:
+        parser.error("--length leaves no room behind --before")
     try:
         regex: re.Pattern[str] = re.compile(str(args.pattern), flags)
     except re.error as error:
-        parser.error(f"Python cannot compile the pattern: {error}")
+        print(
+            f"{parser.prog}: error: Python cannot compile the pattern: {error}",
+            file=sys.stderr,
+        )
+        return 2
     if not hasattr(signal, "setitimer"):
         parser.error("needs signal.setitimer, which Windows does not have")
     signal.signal(signal.SIGALRM, stop)

@@ -890,9 +890,11 @@ PY=$(env -u VIRTUAL_ENV -u CONDA_PREFIX uv python find --system --directory "${C
 
 Exit 1 prints the slow texts. Exit 2 is no result. Exit 0 is no proof: it speaks for these
 units, this length and this start.
-The script uses the engine of Python. A pattern for PCRE or JavaScript that Python compiles
-backtracks in the same way, but PCRE stops at `pcre.backtrack_limit`: `preg_match()` then
-returns `false`, and code that reads this as "no match" lets the text pass.
+The script uses the engine of Python. Other engines can read the same pattern in another way
+(`\a` is a bell in Python and the letter "a" in JavaScript) and have other limits. So run each
+slow text, and your longest normal one, in the engine of the code too. PCRE stops at
+`pcre.backtrack_limit`: `preg_match()` then returns `false`, and code that reads this as
+"no match" lets the text pass.
 
 Repair the pattern first: make the alternatives exclude each other, or use a possessive
 quantifier (`a++`) or an atomic group (`(?>a+)`) where the engine has them. A limit for the

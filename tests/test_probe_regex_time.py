@@ -65,6 +65,15 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("SLOW, more than 0.5 s: 'id=', then 'a' repeated", done.stdout)
 
+    def test_the_head_of_a_group_does_not_hide_a_character(self):
+        for head in ("?:", "?P<name>", "?i:"):
+            self.assert_slow("z", f"^({head}z+)+$")
+
+    def test_no_text_is_longer_than_the_length(self):
+        self.assert_slow("a", "^(?=.{60}$)(a+)+$")
+        self.assert_fast("^(?=.{61}$)(a+)+$")
+        self.assert_fast("^id=(?=.{58}$)(a+)+$", "--before", "id=")
+
     def test_flags_reach_the_pattern(self):
         self.assert_slow("A", "^(a+)+$", "--ignore-case", "--max-chars", "9")
 
@@ -78,6 +87,7 @@ class ProbeTest(unittest.TestCase):
             ["a", "--limit", "nan"],
             ["a", "--limit", "1e-9"],
             ["a", "--limit", "inf"],
+            ["a", "--length", "3", "--before", "id="],
             [],
         ):
             with self.subTest(args=args):
