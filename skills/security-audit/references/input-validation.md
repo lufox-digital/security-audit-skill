@@ -3,6 +3,8 @@
 
 # Input Validation and Output Encoding
 
+> `${CLAUDE_SKILL_DIR}` is a placeholder in this file: Claude Code replaces it only in `SKILL.md`, and the shell does not set it. Before you run a command or open a path from this file, replace it with the absolute path of the directory that holds this skill's `SKILL.md`. Claude Code prints that path as "Base directory for this skill" when the skill loads.
+
 ## filter_var() Gotchas
 
 PHP's `filter_var()` functions are useful but have surprising behaviors that create security gaps.
@@ -864,6 +866,37 @@ final class NoHtmlTagsValidator extends ConstraintValidator
     }
 }
 ```
+
+## Slow Regular Expressions (CWE-1333)
+
+A pattern takes exponential time when one text can be matched in many ways and the match
+fails at the end. Two forms cause most cases:
+
+- a repetition inside a repetition: `(a+)+`, `(\w+\s?)*`;
+- two alternatives inside a repetition that fit the same text: `(?:[A-Z]-|[A-Z]-?)+`.
+  Each alternative alone is fast, so a review that reads them one by one finds nothing.
+
+One test with one long text does not show it. The text has to fit the repeated part, and
+the code may skip long values before the pattern sees them. So repeat every short unit up
+to the length that the code still reads, and measure each run. The script
+`probe-regex-time.py` of this skill does that for units of one to three characters. Pass the
+pattern without its delimiters (`/…/i` of PHP or JavaScript), and its flags as
+`--ignore-case`, `--dot-all` and `--multiline`. When it starts with a fixed text, such as
+`^id=`, name that text with `--before 'id='`: otherwise no text gets to the slow part.
+
+```bash
+PY=$(env -u VIRTUAL_ENV -u CONDA_PREFIX uv python find --system --directory "${CLAUDE_SKILL_DIR}" ">=3.12") && env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --python "$PY" "${CLAUDE_SKILL_DIR}/scripts/probe-regex-time.py" --length 200 '^(?:[A-Z]-|[A-Z]-?)+$'
+```
+
+Exit 1 prints the slow texts. Exit 2 is no result. Exit 0 is no proof: it speaks for these
+units, this length and this start.
+The script uses the engine of Python. A pattern for PCRE or JavaScript that Python compiles
+backtracks in the same way, but PCRE stops at `pcre.backtrack_limit`: `preg_match()` then
+returns `false`, and code that reads this as "no match" lets the text pass.
+
+Repair the pattern first: make the alternatives exclude each other, or use a possessive
+quantifier (`a++`) or an atomic group (`(?>a+)`) where the engine has them. A limit for the
+length of the text comes in addition. Keep the slow text as a test with a time limit.
 
 ## A Filter Must Read Names Like the Decoder (CWE-178)
 
