@@ -69,6 +69,8 @@ PY=$(env -u VIRTUAL_ENV -u CONDA_PREFIX uv python find --system --directory "${C
 
 Run the commands from the skill folder. `check-security-txt.py` lists its options with `--help`.
 
+`scripts/probe-regex-time.py` looks for texts on which a regular expression takes far too long: command and limits in `references/input-validation.md`, "Slow Regular Expressions".
+
 Dispatcher detects the stack from indicator files and runs matching `scripts/scanners/*.sh` (13 ecosystems; see `references/` index).
 
 ---
